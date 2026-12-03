@@ -16,6 +16,6 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Publish to ComfyUI Registry
-        uses: Comfy-Org/publish-action@v1
+        uses: Comfy-Org/publish-node-action@v1
         with:
-          registry_access_token: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
+          registry-access-token: ${{ secrets.COMFY_REGISTRY_ACCESS_TOKEN }}
