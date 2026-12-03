@@ -1,0 +1,22 @@
+[project]
+name = "comfyui-h3-context-chain"
+description = "All-in-one MiniMax-H3 Ref2VA custom node with Chained Context Windows (CCW), built-in sampler, 2nd-pass latent upscale, VAE decode, and deflicker for 15s+ video generation."
+version = "0.1.0"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "Pillow",
+]
+
+[project.urls]
+Repository = "https://github.com/javawock7618/ComfyUI-H3-Context-Chain"
+
+[tool.comfy]
+PublisherId = "javawock7618"
+DisplayName = "ComfyUI-H3-Context-Chain"
+Icon = ""
+includes = [
+    "web",
+    "workflows",
+]

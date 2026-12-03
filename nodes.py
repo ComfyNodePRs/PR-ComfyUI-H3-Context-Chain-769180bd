@@ -1,0 +1,1544 @@
+"""ComfyUI-H3-Context-Chain (Ref2VA All-in-One).
+
+Automatically calculates the exact number of static-standard context windows
+matching ComfyUI's native MiniMaxH3ContextWindows node (17k + 5 frame grid,
+5k + 2 latent_t), encodes Ref2VA references once, combines per-window
+conditionings (Global Prompt + Window[i] Prompt) for use with
+`split_conds_to_windows=True`, and outputs aligned `context_length` and
+`context_overlap` INTs for direct wiring into MiniMaxH3ContextWindows.
+"""
+
+import json
+import logging
+import math
+import torch
+
+import nodes
+import node_helpers
+import comfy.model_management
+import comfy.nested_tensor
+import comfy.utils
+import comfy.audio
+import comfy.context_windows
+
+try:
+    from server import PromptServer
+except Exception:
+    PromptServer = None
+
+
+def _send_h3cc_progress(node_id, stage: str, progress: float, active_window: int = -1, total_windows: int = 0):
+    if PromptServer is None or getattr(PromptServer, "instance", None) is None:
+        return
+    try:
+        PromptServer.instance.send_sync(
+            "h3cc_progress",
+            {
+                "node_id": str(node_id) if node_id is not None else "",
+                "stage": str(stage),
+                "progress": float(max(0.0, min(1.0, progress))),
+                "active_window": int(active_window),
+                "total_windows": int(total_windows),
+            },
+        )
+    except Exception:
+        pass
+
+try:
+    from comfy_extras.nodes_minimax_h3 import (
+        CANVAS_MULTIPLE,
+        REF_IMAGE_SHORT_EDGE,
+        FPS,
+        AUDIO_LATENT_FPS,
+        align_frame_count,
+        video_latent_t,
+        temporal_shape,
+        adapt_canvas,
+        _resize,
+        _encode_ref_audio,
+        _empty_av_latent,
+    )
+except Exception:
+    # Safe fallbacks mirroring comfy_extras/nodes_minimax_h3.py
+    CANVAS_MULTIPLE = 32
+    BASE_SHORT_EDGE = 768
+    MAX_PIXELS = 768 * 1344
+    REF_IMAGE_SHORT_EDGE = 2048
+    FPS = 24
+    AUDIO_LATENT_FPS = 40
+
+    def align_frame_count(n):
+        n = max(5, int(n))
+        while n % 17 != 5:
+            n += 1
+        return n
+
+    def video_latent_t(frame_count):
+        return 2 if frame_count <= 5 else ((frame_count - 5) // 17) * 5 + 2
+
+    def temporal_shape(length):
+        frame_count = align_frame_count(max(5, length))
+        duration = frame_count / FPS
+        return frame_count, video_latent_t(frame_count), round(duration * AUDIO_LATENT_FPS)
+
+    def adapt_canvas(width, height):
+        ratio = width / height
+        if ratio >= 1.0:
+            nom_w, nom_h = BASE_SHORT_EDGE * ratio, BASE_SHORT_EDGE
+        else:
+            nom_w, nom_h = BASE_SHORT_EDGE, BASE_SHORT_EDGE / ratio
+        if nom_w * nom_h > MAX_PIXELS:
+            s = math.sqrt(MAX_PIXELS / (nom_w * nom_h))
+            nom_w, nom_h = nom_w * s, nom_h * s
+        return (
+            max(CANVAS_MULTIPLE, round(nom_w / CANVAS_MULTIPLE) * CANVAS_MULTIPLE),
+            max(CANVAS_MULTIPLE, round(nom_h / CANVAS_MULTIPLE) * CANVAS_MULTIPLE),
+        )
+
+    def _resize(image, width, height, crop):
+        samples = image[..., :3].movedim(-1, 1)
+        samples = comfy.utils.common_upscale(samples, width, height, "lanczos", crop)
+        return samples.movedim(1, -1)
+
+    def _encode_ref_audio(audio_vae, audio):
+        waveform = audio["waveform"]
+        sr = audio["sample_rate"]
+        vae_sr = getattr(audio_vae, "audio_sample_rate", 32000)
+        if sr != vae_sr:
+            waveform = comfy.audio.resample(waveform, sr, vae_sr)
+        z = audio_vae.encode(waveform[:1].movedim(1, -1))
+        return z, z.shape[-1]
+
+    def _empty_av_latent(width, height, length, batch_size=1):
+        frame_count, latent_t, audio_t = temporal_shape(length)
+        video = torch.zeros(
+            [batch_size, 24, latent_t, height // 16, width // 16],
+            device=comfy.model_management.intermediate_device(),
+        )
+        audio = torch.zeros(
+            [batch_size, 32, 2, audio_t],
+            device=comfy.model_management.intermediate_device(),
+        )
+        return {"samples": comfy.nested_tensor.NestedTensor((video, audio))}, frame_count
+
+
+def compute_h3_static_windows(total_frames: int, context_length: int, context_overlap: int):
+    """Mirror MiniMaxH3ContextWindowsNode + STATIC_STANDARD window layout."""
+    aligned_total = align_frame_count(max(5, int(total_frames)))
+    total_lat = video_latent_t(aligned_total)
+
+    aligned_ctx_len = align_frame_count(max(22, int(context_length)))
+    aligned_ctx_ov = align_frame_count(max(5, int(context_overlap)))
+
+    # Clamp overlap to at most context_length - 17 (matches ctx_len_lat - 5)
+    max_ov_frames = max(5, aligned_ctx_len - 17)
+    if aligned_ctx_ov > max_ov_frames:
+        aligned_ctx_ov = max_ov_frames
+
+    ctx_len_lat = video_latent_t(aligned_ctx_len)
+    ctx_ov_lat = max(0, min(video_latent_t(aligned_ctx_ov), ctx_len_lat - 5))
+
+    if total_lat <= ctx_len_lat:
+        windows = [(0, total_lat)]
+    else:
+        delta = max(1, ctx_len_lat - ctx_ov_lat)
+        windows = []
+        for start_idx in range(0, total_lat, delta):
+            ending = start_idx + ctx_len_lat
+            if ending >= total_lat:
+                final_delta = ending - total_lat
+                final_start_idx = max(0, start_idx - final_delta)
+                windows.append((final_start_idx, min(total_lat, final_start_idx + ctx_len_lat)))
+                break
+            windows.append((start_idx, ending))
+
+    return {
+        "aligned_total": aligned_total,
+        "total_lat": total_lat,
+        "aligned_ctx_len": aligned_ctx_len,
+        "aligned_ctx_ov": aligned_ctx_ov,
+        "ctx_len_lat": ctx_len_lat,
+        "ctx_ov_lat": ctx_ov_lat,
+        "windows": windows,
+    }
+
+
+def _join_prompts(global_prompt: str, window_prompt: str, mode: str) -> str:
+    g = (global_prompt or "").strip()
+    w = (window_prompt or "").strip()
+    if g and w:
+        if mode == "window_then_global":
+            return f"{w}\n{g}"
+        return f"{g}\n{w}"
+    return w or g
+
+
+class _H3ContextOptionalDict(dict):
+    """Allow dynamic auto-grow inputs (prompt_1..9, ref_image_1..9, ref_video_1..3, etc.) in ComfyUI validation."""
+
+    def _dynamic_spec(self, key: str):
+        k = str(key or "")
+        for prefix, typ, max_n in (
+            ("prompt_", "STRING", 9),
+            ("ref_image_", "IMAGE", 9),
+            ("ref_video_", "IMAGE", 3),
+            ("ref_video_audio_", "AUDIO", 3),
+            ("ref_audio_", "AUDIO", 3),
+        ):
+            if k.startswith(prefix):
+                suffix = k[len(prefix):]
+                if suffix.isdigit():
+                    num = int(suffix)
+                    if 1 <= num <= max_n:
+                        if typ == "STRING":
+                            return (typ, {"forceInput": True})
+                        return (typ,)
+        return None
+
+    def __contains__(self, key):
+        if super().__contains__(key):
+            return True
+        return self._dynamic_spec(key) is not None
+
+    def __getitem__(self, key):
+        if super().__contains__(key):
+            return super().__getitem__(key)
+        spec = self._dynamic_spec(key)
+        if spec is not None:
+            return spec
+        raise KeyError(key)
+
+    def get(self, key, default=None):
+        if key in self:
+            return self[key]
+        return default
+
+
+def _make_basic_guider(model, conditioning):
+    """Create a BasicGuider-compatible guider (CFG=1.0, positive only)."""
+    try:
+        from comfy_extras.nodes_custom_sampler import Guider_Basic
+        g = Guider_Basic(model)
+        g.set_conds(conditioning)
+        return g
+    except Exception:
+        import comfy.samplers
+        g = comfy.samplers.CFGGuider(model)
+        g.set_conds(conditioning, None)
+        g.set_cfg(1.0)
+        return g
+
+
+def _prepare_window_noise(noise_obj, win_samples, seed: int):
+    """Generate noise for a single window (supports both NestedTensor AV and plain video tensor)."""
+    import comfy.sample
+    if isinstance(win_samples, comfy.nested_tensor.NestedTensor):
+        tensors = win_samples.unbind()
+        noises = tuple(comfy.sample.prepare_noise(t, seed) for t in tensors)
+        return comfy.nested_tensor.NestedTensor(noises)
+    return comfy.sample.prepare_noise(win_samples, seed)
+
+
+
+
+def _prepare_driven_audio_latent(vae_audio, audio_dict, target_audio_t: int, device=None):
+    """Encode a driven AUDIO input with vae_audio and align temporal length to target_audio_t (40Hz tokens)."""
+    if audio_dict is None:
+        return None
+    if vae_audio is None:
+        raise ValueError("vae_audio is required when ref_audio_1 mode is set to 'driven'.")
+
+    z, _ = _encode_ref_audio(vae_audio, audio_dict)
+    if not isinstance(z, torch.Tensor):
+        raise RuntimeError("vae_audio.encode did not return a tensor.")
+
+    if device is not None:
+        z = z.to(device=device)
+
+    cur_t = int(z.shape[-1])
+    tgt_t = int(target_audio_t)
+    if tgt_t > 0 and cur_t != tgt_t:
+        if cur_t > tgt_t:
+            z = z[..., :tgt_t]
+        else:
+            pad_t = tgt_t - cur_t
+            if cur_t > 0:
+                last_tok = z[..., -1:].expand(*z.shape[:-1], pad_t)
+                z = torch.cat([z, last_tok], dim=-1)
+            else:
+                z = torch.zeros((*z.shape[:-1], tgt_t), dtype=z.dtype, device=z.device)
+    return z
+
+
+def _call_comfy_node(node_name: str, **kwargs):
+    """Invoke a registered ComfyUI node (supports both V3 execute() and V1 FUNCTION)."""
+    cls = nodes.NODE_CLASS_MAPPINGS.get(node_name)
+    if cls is None:
+        raise RuntimeError(f"Required ComfyUI node '{node_name}' is not registered.")
+    if hasattr(cls, "execute") and callable(getattr(cls, "execute")):
+        res = cls.execute(**kwargs)
+        if hasattr(res, "args"):
+            return res.args
+        return res
+    inst = cls()
+    fn = getattr(inst, getattr(cls, "FUNCTION", "execute"))
+    return fn(**kwargs)
+
+
+def _calculate_sigmas(model, scheduler: str, steps: int, denoise: float = 1.0):
+    """Mirror ComfyUI BasicScheduler sigma calculation."""
+    import comfy.samplers
+    ms = model.get_model_object("model_sampling")
+    steps = max(1, int(steps))
+    denoise = float(max(0.0, min(1.0, denoise)))
+    if denoise <= 0.0:
+        return torch.FloatTensor([])
+    if denoise >= 1.0:
+        return comfy.samplers.calculate_sigmas(ms, scheduler, steps).cpu()
+    total_steps = max(steps, int(steps / denoise))
+    sigmas = comfy.samplers.calculate_sigmas(ms, scheduler, total_steps).cpu()
+    return sigmas[-(steps + 1):]
+
+
+def _sanitize_audio(audio_dict):
+    """Ensure decoded audio waveform contains no NaN/Inf so AAC encoding never fails."""
+    if not isinstance(audio_dict, dict) or "waveform" not in audio_dict:
+        return audio_dict
+    wf = audio_dict["waveform"]
+    if isinstance(wf, torch.Tensor):
+        if not torch.isfinite(wf).all():
+            logging.warning("[H3-Context-Chain] Non-finite values detected in decoded audio; sanitizing for AAC.")
+            wf = torch.nan_to_num(wf, nan=0.0, posinf=0.0, neginf=0.0)
+        wf = wf.clamp(-1.0, 1.0)
+        out = dict(audio_dict)
+        out["waveform"] = wf
+        return out
+    return audio_dict
+
+
+def _run_chained_ccw_pass(
+    model,
+    conditioning,
+    latent_image,
+    base_seed: int,
+    sampler,
+    sigmas,
+    context_length: int,
+    context_overlap: int,
+    anchor_strength: float = 1.0,
+    audio_anchor_strength: float = 1.0,
+    audio_crossfade: int = 2,
+    seed_offset_per_window: bool = True,
+    unique_id=None,
+    stage_prefix: str = "Sampling",
+    prog_start: float = 0.20,
+    prog_end: float = 0.58,
+    driven_audio_mode: bool = False,
+    driven_audio_strength: float = 1.0,
+):
+    """Sequential Chained Context Windows pass (no video overlap averaging, 1-window VRAM)."""
+    import comfy.sample
+    try:
+        import latent_preview
+    except Exception:
+        latent_preview = None
+
+    m = model.clone()
+    m.model_options.pop("context_handler", None)
+
+    raw_samples = latent_image["samples"]
+    is_av = isinstance(raw_samples, comfy.nested_tensor.NestedTensor)
+    if is_av:
+        full_v, full_a = raw_samples.unbind()
+    else:
+        full_v, full_a = raw_samples, None
+
+    total_lat = int(full_v.shape[2])
+    total_aud = int(full_a.shape[-1]) if full_a is not None else 0
+
+    k_blocks = max(0, (total_lat - 2) // 5)
+    est_total_frames = k_blocks * 17 + 5
+
+    info = compute_h3_static_windows(est_total_frames, context_length, context_overlap)
+    windows = info["windows"]
+    num_windows = len(windows)
+
+    out_v = full_v.detach().to("cpu", copy=True)
+    out_a = full_a.detach().to("cpu", copy=True) if full_a is not None else None
+
+    num_conds = len(conditioning) if isinstance(conditioning, (list, tuple)) else 0
+    v_mask_val = float(max(0.0, min(1.0, 1.0 - float(anchor_strength))))
+    a_mask_val = float(max(0.0, min(1.0, 1.0 - float(audio_anchor_strength))))
+
+    prev_e_lat = 0
+    prev_e_aud = 0
+    dev = comfy.model_management.intermediate_device()
+
+    for i, (s_lat, e_lat) in enumerate(windows):
+        s_blk = s_lat // 5
+        e_blk = max(0, (e_lat - 2) // 5)
+        s_frame = s_blk * 17
+        e_frame = e_blk * 17 + 5
+
+        if is_av and total_aud > 0:
+            s_aud = min(total_aud, max(0, int(round(s_frame * AUDIO_LATENT_FPS / FPS))))
+            if e_lat >= total_lat:
+                e_aud = total_aud
+            else:
+                e_aud = min(total_aud, max(s_aud + 1, int(round(e_frame * AUDIO_LATENT_FPS / FPS))))
+        else:
+            s_aud, e_aud = 0, 0
+
+        win_v = full_v[:, :, s_lat:e_lat].detach().to(dev, copy=True)
+        win_a = full_a[:, :, :, s_aud:e_aud].detach().to(dev, copy=True) if is_av else None
+
+        ov_lat = max(0, prev_e_lat - s_lat) if i > 0 else 0
+        ov_aud = max(0, prev_e_aud - s_aud) if (i > 0 and is_av) else 0
+
+        noise_mask = None
+        driven_a_mask_val = float(max(0.0, min(1.0, 1.0 - float(driven_audio_strength))))
+        if i > 0 and ov_lat > 0:
+            win_v[:, :, :ov_lat] = out_v[:, :, s_lat:prev_e_lat].to(device=dev, dtype=win_v.dtype)
+            v_mask = torch.ones((win_v.shape[0], 1, win_v.shape[2], 1, 1), dtype=torch.float32, device=dev)
+            v_mask[:, :, :ov_lat] = v_mask_val
+
+            if is_av and win_a is not None:
+                base_a_val = driven_a_mask_val if driven_audio_mode else 1.0
+                a_mask = torch.full((win_a.shape[0], 1, 1, win_a.shape[-1]), base_a_val, dtype=torch.float32, device=dev)
+                if ov_aud > 0:
+                    win_a[:, :, :, :ov_aud] = out_a[:, :, :, s_aud:prev_e_aud].to(device=dev, dtype=win_a.dtype)
+                    a_mask[:, :, :, :ov_aud] = min(a_mask_val, base_a_val)
+                noise_mask = comfy.nested_tensor.NestedTensor((v_mask, a_mask))
+            else:
+                noise_mask = v_mask
+        elif driven_audio_mode and is_av and win_a is not None:
+            v_mask = torch.ones((win_v.shape[0], 1, win_v.shape[2], 1, 1), dtype=torch.float32, device=dev)
+            a_mask = torch.full((win_a.shape[0], 1, 1, win_a.shape[-1]), driven_a_mask_val, dtype=torch.float32, device=dev)
+            noise_mask = comfy.nested_tensor.NestedTensor((v_mask, a_mask))
+
+        win_samples = comfy.nested_tensor.NestedTensor((win_v, win_a)) if is_av else win_v
+
+        if num_conds == 0:
+            win_cond = conditioning
+        elif num_conds == num_windows:
+            win_cond = [conditioning[i]]
+        else:
+            c_idx = min(num_conds - 1, int(round(i * (num_conds - 1) / max(1, num_windows - 1))))
+            win_cond = [conditioning[c_idx]]
+
+        guider = _make_basic_guider(m, win_cond)
+        win_seed = int(base_seed) + (i if seed_offset_per_window else 0)
+        win_samples = comfy.sample.fix_empty_latent_channels(guider.model_patcher, win_samples, noise_mask)
+        win_noise = _prepare_window_noise(None, win_samples, win_seed)
+
+        p_ratio = prog_start + (prog_end - prog_start) * (i / max(1, num_windows))
+        _send_h3cc_progress(unique_id, f"{stage_prefix} W{i + 1}/{num_windows}", p_ratio, i, num_windows)
+
+        callback = None
+        if latent_preview is not None:
+            try:
+                callback = latent_preview.prepare_callback(guider.model_patcher, max(1, sigmas.shape[-1] - 1))
+            except Exception:
+                callback = None
+
+        logging.info(
+            "[H3-Context-Chain] %s W%d/%d | lat [%d:%d] (ov=%d) | aud [%d:%d] (ov=%d) | seed=%d",
+            stage_prefix,
+            i + 1,
+            num_windows,
+            s_lat,
+            e_lat,
+            ov_lat,
+            s_aud,
+            e_aud,
+            ov_aud,
+            win_seed,
+        )
+
+        res = guider.sample(
+            win_noise,
+            win_samples,
+            sampler,
+            sigmas,
+            denoise_mask=noise_mask,
+            callback=callback,
+            disable_pbar=False,
+            seed=win_seed,
+        )
+
+        if is_av and isinstance(res, comfy.nested_tensor.NestedTensor):
+            res_v, res_a = res.unbind()
+        else:
+            res_v, res_a = res, None
+
+        res_v_cpu = res_v.detach().to("cpu")
+        res_a_cpu = res_a.detach().to("cpu") if res_a is not None else None
+
+        if i == 0:
+            out_v[:, :, s_lat:e_lat] = res_v_cpu
+            if is_av and out_a is not None and res_a_cpu is not None:
+                out_a[:, :, :, s_aud:e_aud] = res_a_cpu
+        else:
+            out_v[:, :, prev_e_lat:e_lat] = res_v_cpu[:, :, ov_lat:]
+            if is_av and out_a is not None and res_a_cpu is not None:
+                cf = min(int(audio_crossfade), ov_aud, prev_e_aud - s_aud)
+                if cf > 0:
+                    w_fade = torch.linspace(0.0, 1.0, steps=cf + 2, dtype=out_a.dtype)[1:-1].view(1, 1, 1, cf)
+                    old_tail = out_a[:, :, :, prev_e_aud - cf : prev_e_aud]
+                    new_tail = res_a_cpu[:, :, :, ov_aud - cf : ov_aud]
+                    out_a[:, :, :, prev_e_aud - cf : prev_e_aud] = old_tail * (1.0 - w_fade) + new_tail * w_fade
+                out_a[:, :, :, prev_e_aud:e_aud] = res_a_cpu[:, :, :, ov_aud:]
+
+        prev_e_lat = e_lat
+        prev_e_aud = e_aud
+
+        del res, res_v, res_a, win_samples, win_v, win_a, win_noise, noise_mask, guider
+        comfy.model_management.soft_empty_cache()
+
+    out_nested = comfy.nested_tensor.NestedTensor((out_v, out_a)) if is_av else out_v
+    out_latent = latent_image.copy()
+    out_latent["samples"] = out_nested
+    out_latent.pop("noise_mask", None)
+    return out_latent
+
+
+def _run_native_cw_pass(
+    model,
+    conditioning,
+    latent_image,
+    base_seed: int,
+    sampler,
+    sigmas,
+    ctx_len_lat: int,
+    ctx_ov_lat: int,
+    fuse_method: str,
+    freenoise: bool,
+    driven_audio_mode: bool = False,
+    driven_audio_strength: float = 1.0,
+):
+    """Standard ComfyUI native Context Windows sampling pass."""
+    import comfy.sample
+    try:
+        import latent_preview
+    except Exception:
+        latent_preview = None
+
+    m = model.clone()
+    m.model_options["context_handler"] = comfy.context_windows.IndexListContextHandler(
+        context_schedule=comfy.context_windows.get_matching_context_schedule(
+            comfy.context_windows.ContextSchedules.STATIC_STANDARD
+        ),
+        fuse_method=comfy.context_windows.get_matching_fuse_method(fuse_method),
+        context_length=ctx_len_lat,
+        context_overlap=ctx_ov_lat,
+        context_stride=1,
+        closed_loop=False,
+        dim=2,
+        freenoise=bool(freenoise),
+        cond_retain_index_list=[],
+        split_conds_to_windows=True,
+        latent_retain_index_list=[],
+        causal_window_fix=False,
+    )
+    comfy.context_windows.create_prepare_sampling_wrapper(m)
+    if bool(freenoise):
+        comfy.context_windows.create_sampler_sample_wrapper(m)
+
+    guider = _make_basic_guider(m, conditioning)
+    denoise_mask = None
+    if driven_audio_mode and isinstance(latent_image["samples"], comfy.nested_tensor.NestedTensor):
+        v_s, a_s = latent_image["samples"].unbind()
+        dev = comfy.model_management.intermediate_device()
+        v_m = torch.ones((v_s.shape[0], 1, v_s.shape[2], 1, 1), dtype=torch.float32, device=dev)
+        a_m_val = float(max(0.0, min(1.0, 1.0 - float(driven_audio_strength))))
+        a_m = torch.full((a_s.shape[0], 1, 1, a_s.shape[-1]), a_m_val, dtype=torch.float32, device=dev)
+        denoise_mask = comfy.nested_tensor.NestedTensor((v_m, a_m))
+
+    samples = comfy.sample.fix_empty_latent_channels(guider.model_patcher, latent_image["samples"], denoise_mask)
+    noise = _prepare_window_noise(None, samples, int(base_seed))
+
+    callback = None
+    if latent_preview is not None:
+        try:
+            callback = latent_preview.prepare_callback(guider.model_patcher, max(1, sigmas.shape[-1] - 1))
+        except Exception:
+            callback = None
+
+    res = guider.sample(
+        noise,
+        samples,
+        sampler,
+        sigmas,
+        denoise_mask=denoise_mask,
+        callback=callback,
+        disable_pbar=False,
+        seed=int(base_seed),
+    )
+    out_latent = latent_image.copy()
+    out_latent["samples"] = res
+    out_latent.pop("noise_mask", None)
+    return out_latent
+
+
+class ComfyUIH3ContextChain:
+    """All-in-One MiniMax H3 Context Conditioning + Chained CCW Sampler + Latent Upscale + Deflicker."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        import comfy.samplers
+        samplers = list(getattr(comfy.samplers.KSampler, "SAMPLERS", ["res_multistep", "euler"]))
+        schedulers = list(getattr(comfy.samplers.KSampler, "SCHEDULERS", ["simple", "normal"]))
+        fuse_list = ["chained-ccw"] + list(
+            getattr(comfy.context_windows.ContextFuseMethods, "LIST_STATIC", ["pyramid", "overlap-linear", "flat", "relative"])
+        )
+        return {
+            "required": {
+                "model": ("MODEL", {"tooltip": "MiniMax H3 Ref2VA model."}),
+                "clip": ("CLIP",),
+                "vae_video": ("VAE", {"tooltip": "MiniMax H3 Video VAE (used for Ref2VA encoding and final video decoding)."}),
+                "vae_audio": ("VAE", {"tooltip": "MiniMax H3 Audio VAE (used for Ref2VA audio encoding and 1st-pass audio decoding)."}),
+                "duration_sec": ("FLOAT", {
+                    "default": 15.0,
+                    "min": 0.2,
+                    "max": 150.0,
+                    "step": 0.1,
+                    "tooltip": "Target video duration in seconds (24 fps, snapped up to H3's 17k+5 frame grid).",
+                }),
+                "width": ("INT", {
+                    "default": 864,
+                    "min": 32,
+                    "max": nodes.MAX_RESOLUTION,
+                    "step": 32,
+                }),
+                "height": ("INT", {
+                    "default": 480,
+                    "min": 32,
+                    "max": nodes.MAX_RESOLUTION,
+                    "step": 32,
+                }),
+                "context_length": ("INT", {
+                    "default": 124,
+                    "min": 22,
+                    "max": nodes.MAX_RESOLUTION,
+                    "step": 17,
+                }),
+                "context_overlap": ("INT", {
+                    "default": 39,
+                    "min": 5,
+                    "max": nodes.MAX_RESOLUTION,
+                    "step": 17,
+                }),
+                "ref_image_size": (["match", "max"], {"default": "max"}),
+                "prompt_join_mode": (["global_then_window", "window_then_global"], {"default": "global_then_window"}),
+                "fuse_method": (fuse_list, {"default": "chained-ccw"}),
+                "freenoise": ("BOOLEAN", {"default": False}),
+                "sampler_name": (samplers, {"default": "res_multistep" if "res_multistep" in samplers else samplers[0]}),
+                "scheduler": (schedulers, {"default": "simple" if "simple" in schedulers else schedulers[0]}),
+                "steps": ("INT", {"default": 8, "min": 1, "max": 100, "step": 1}),
+                "noise_seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFFFFFFFFFF}),
+                "anchor_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "audio_anchor_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "audio_crossfade": ("INT", {"default": 2, "min": 0, "max": 16, "step": 1}),
+                "seed_offset_per_window": ("BOOLEAN", {"default": True}),
+                "enable_latent_upscale": ("BOOLEAN", {"default": True}),
+                "upscale_scale": ("FLOAT", {"default": 1.5, "min": 1.0, "max": 4.0, "step": 0.1}),
+                "upscale_steps": ("INT", {"default": 3, "min": 1, "max": 50, "step": 1}),
+                "upscale_denoise": ("FLOAT", {"default": 0.30, "min": 0.05, "max": 1.0, "step": 0.05}),
+                "enable_tiled_decode": ("BOOLEAN", {"default": False}),
+                "enable_deflicker": ("BOOLEAN", {"default": True}),
+                "deflicker_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "deflicker_direction": (["bidirectional", "forward", "backward"], {"default": "bidirectional"}),
+                "deflicker_threshold": ("FLOAT", {"default": 0.10, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "prompts_state": ("STRING", {
+                    "default": '{"global":"","windows":[""],"slotsCollapsed":false}',
+                    "multiline": False,
+                }),
+                "audio_mode": (["reference", "driven"], {
+                    "default": "reference",
+                    "tooltip": "When ref_audio_1 is connected: 'reference' passes audio as Ref2VA conditioning; 'driven' encodes audio via vae_audio into the initial AV audio latent.",
+                }),
+                "audio_driven_strength": ("FLOAT", {
+                    "default": 1.0,
+                    "min": 0.0,
+                    "max": 1.0,
+                    "step": 0.05,
+                    "tooltip": "In 'driven' mode, controls how much initial audio latent is retained vs. noised (1.0 = full driven audio latent; 0.0 = pure noise).",
+                }),
+            },
+            "optional": _H3ContextOptionalDict({
+                "latent_upscale_model": ("LATENT_UPSCALE_MODEL", {"tooltip": "Optional MiniMax H3 3D Latent Upscaler model. Skipped when unconnected."}),
+                "optical_flow_model": ("OPTICAL_FLOW", {"tooltip": "Optional Optical Flow model for VideoDeflicker. Skipped when unconnected."}),
+                "width_in": ("INT", {"forceInput": True}),
+                "height_in": ("INT", {"forceInput": True}),
+                "duration_in": ("FLOAT", {"forceInput": True}),
+                "ctx_len_in": ("INT", {"forceInput": True}),
+                "overlap_in": ("INT", {"forceInput": True}),
+                "prompt_global": ("STRING", {"forceInput": True}),
+                "prompt_1": ("STRING", {"forceInput": True}),
+                "ref_image_1": ("IMAGE",),
+                "ref_video_1": ("IMAGE",),
+                "ref_video_audio_1": ("AUDIO",),
+                "ref_audio_1": ("AUDIO",),
+            }),
+            "hidden": {
+                "unique_id": "UNIQUE_ID",
+            },
+        }
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, **kwargs):
+        return True
+
+    RETURN_TYPES = ("IMAGE", "AUDIO", "FLOAT")
+    RETURN_NAMES = ("image", "audio", "fps")
+    FUNCTION = "execute"
+    CATEGORY = "model/conditioning/minimax"
+    DESCRIPTION = (
+        "All-in-One MiniMax H3 Ref2VA node with Context Windows (Chained CCW & Native), "
+        "built-in Sampler, Latent Upscale (with clean 1st-pass audio isolation), VAE Decode, and VideoDeflicker."
+    )
+
+    def execute(
+        self,
+        model,
+        clip,
+        vae_video,
+        vae_audio,
+        duration_sec,
+        width,
+        height,
+        context_length,
+        context_overlap,
+        ref_image_size="max",
+        audio_mode="reference",
+        audio_driven_strength=1.0,
+        prompt_join_mode="global_then_window",
+        fuse_method="chained-ccw",
+        freenoise=False,
+        sampler_name="res_multistep",
+        scheduler="simple",
+        steps=8,
+        noise_seed=0,
+        anchor_strength=1.0,
+        audio_anchor_strength=1.0,
+        audio_crossfade=2,
+        seed_offset_per_window=True,
+        enable_latent_upscale=True,
+        upscale_scale=1.5,
+        upscale_steps=3,
+        upscale_denoise=0.30,
+        enable_tiled_decode=False,
+        enable_deflicker=True,
+        deflicker_strength=1.0,
+        deflicker_direction="bidirectional",
+        deflicker_threshold=0.10,
+        prompts_state="{}",
+        latent_upscale_model=None,
+        optical_flow_model=None,
+        width_in=None,
+        height_in=None,
+        duration_in=None,
+        ctx_len_in=None,
+        overlap_in=None,
+        prompt_global=None,
+        unique_id=None,
+        **kwargs,
+    ):
+        import comfy.samplers
+
+        # 1. Resolve geometry & context schedule
+        eff_width = int(width_in) if width_in is not None and int(width_in) > 0 else int(width)
+        eff_height = int(height_in) if height_in is not None and int(height_in) > 0 else int(height)
+        w_px = max(CANVAS_MULTIPLE, round(eff_width / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+        h_px = max(CANVAS_MULTIPLE, round(eff_height / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+
+        from_duration_in = duration_in is not None and float(duration_in) > 0
+        eff_duration_sec = float(duration_in) if from_duration_in else float(duration_sec)
+        raw_frames = max(5, int(round(eff_duration_sec * FPS)))
+
+        from_ctx_len_in = ctx_len_in is not None and int(ctx_len_in) > 0
+        from_overlap_in = overlap_in is not None and int(overlap_in) > 0
+        eff_ctx_len = int(ctx_len_in) if from_ctx_len_in else int(context_length)
+        eff_ctx_ov = int(overlap_in) if from_overlap_in else int(context_overlap)
+
+        info = compute_h3_static_windows(raw_frames, eff_ctx_len, eff_ctx_ov)
+        aligned_frames = info["aligned_total"]
+        aligned_ctx_len = info["aligned_ctx_len"]
+        aligned_ctx_ov = info["aligned_ctx_ov"]
+        ctx_len_lat = info["ctx_len_lat"]
+        ctx_ov_lat = info["ctx_ov_lat"]
+        windows = info["windows"]
+        num_windows = len(windows)
+
+        # 2. Conditioning stage (0% -> 20%)
+        _send_h3cc_progress(unique_id, "Conditioning...", 0.04, -1, num_windows)
+        latent, frame_count = _empty_av_latent(w_px, h_px, aligned_frames)
+
+        global_prompt = ""
+        window_prompts = []
+        try:
+            parsed = json.loads(prompts_state) if isinstance(prompts_state, str) and prompts_state.strip() else {}
+            if isinstance(parsed, dict):
+                global_prompt = str(parsed.get("global", "") or "")
+                raw_w = parsed.get("windows", [])
+                if isinstance(raw_w, list):
+                    window_prompts = [str(x or "") for x in raw_w]
+        except Exception:
+            global_prompt = ""
+            window_prompts = []
+
+        if prompt_global is not None:
+            global_prompt = str(prompt_global)
+
+        ref_items = []
+        ref_blocks = []
+
+        for idx in range(1, 10):
+            img = kwargs.get(f"ref_image_{idx}")
+            if img is None:
+                continue
+            ih, iw = img.shape[1], img.shape[2]
+            if ref_image_size == "match":
+                scale = min(1.0, math.sqrt((w_px * h_px) / (iw * ih)))
+            else:
+                scale = min(1.0, REF_IMAGE_SHORT_EDGE / min(iw, ih))
+            tw = max(CANVAS_MULTIPLE, round(iw * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+            th = max(CANVAS_MULTIPLE, round(ih * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+            resized = _resize(img[:1], tw, th, "disabled")
+            ref_items.append({"type": "image", "data": resized})
+            if vae_video is not None:
+                z = vae_video.encode(resized)
+                ref_blocks.append({
+                    "kind": "image",
+                    "latent_h": th // 16,
+                    "latent_w": tw // 16,
+                    "latent": z,
+                })
+
+        for idx in range(1, 4):
+            video_frames = kwargs.get(f"ref_video_{idx}")
+            soundtrack = kwargs.get(f"ref_video_audio_{idx}")
+            if video_frames is None:
+                continue
+            vh, vw = video_frames.shape[1], video_frames.shape[2]
+            cw, ch = adapt_canvas(vw, vh)
+            if vw * vh < cw * ch:
+                cw = max(CANVAS_MULTIPLE, round(vw / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+                ch = max(CANVAS_MULTIPLE, round(vh / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+            frames = _resize(video_frames, cw, ch, "disabled")
+            if frames.shape[0] > frame_count:
+                frames = frames[:frame_count]
+            n = frames.shape[0]
+            if n < 5:
+                raise ValueError("MiniMax H3 reference videos need at least 5 frames (~0.2s at 24 fps)")
+            while n % 17 != 5:
+                n -= 1
+            frames = frames[:n]
+            if soundtrack is not None:
+                ref_items.append({"type": "audio"})
+            sample_idx = list(range(0, frames.shape[0], FPS // 2))
+            qwen_frames = frames[sample_idx]
+            ref_items.append({
+                "type": "video",
+                "data": qwen_frames,
+                "timestamps": [i / 2.0 for i in range(len(sample_idx))],
+            })
+            if vae_video is None:
+                continue
+            z = vae_video.encode(frames)
+            audio_latent, ref_audio_t = (None, 0)
+            if soundtrack is not None and vae_audio is not None:
+                audio_latent, ref_audio_t = _encode_ref_audio(vae_audio, soundtrack)
+            ref_blocks.append({
+                "kind": "video_audio" if ref_audio_t else "video",
+                "latent_t": z.shape[2],
+                "latent_h": ch // 16,
+                "latent_w": cw // 16,
+                "ref_audio_t": ref_audio_t,
+                "latent": z,
+                "audio_latent": audio_latent,
+            })
+
+        driven_audio_lat = None
+        use_driven_audio = False
+
+        for idx in range(1, 4):
+            audio = kwargs.get(f"ref_audio_{idx}")
+            if audio is None:
+                continue
+            if idx == 1 and str(audio_mode) == "driven":
+                use_driven_audio = True
+                init_v, init_a = latent["samples"].unbind()
+                tgt_aud_t = int(init_a.shape[-1])
+                enc_a = _prepare_driven_audio_latent(vae_audio, audio, tgt_aud_t, device=init_a.device)
+                driven_audio_lat = enc_a.to(dtype=init_a.dtype)
+                # Place encoded audio latent into initial AV latent; denoise_mask controls retention via audio_driven_strength
+                strength_a = float(max(0.0, min(1.0, float(audio_driven_strength))))
+                latent["samples"] = comfy.nested_tensor.NestedTensor((init_v, driven_audio_lat))
+                logging.info(
+                    "[H3-Context-Chain] Audio mode=driven (ref_audio_1): encoded audio latent shape=%s (target_t=%d, strength=%.2f)",
+                    tuple(driven_audio_lat.shape),
+                    tgt_aud_t,
+                    strength_a,
+                )
+                continue
+
+            ref_items.append({"type": "audio"})
+            if vae_audio is not None:
+                audio_latent, ref_audio_t = _encode_ref_audio(vae_audio, audio)
+                ref_blocks.append({
+                    "kind": "audio",
+                    "ref_audio_t": ref_audio_t,
+                    "audio_latent": audio_latent,
+                })
+
+        combined_cond = []
+        prompt_cache = {}
+        for i in range(num_windows):
+            ext_p = kwargs.get(f"prompt_{i + 1}")
+            w_text = str(ext_p) if ext_p is not None else (window_prompts[i] if i < len(window_prompts) else "")
+            full_prompt = _join_prompts(global_prompt, w_text, prompt_join_mode)
+
+            _send_h3cc_progress(unique_id, f"Conditioning W{i + 1}/{num_windows}", 0.06 + 0.14 * (i / max(1, num_windows)), i, num_windows)
+
+            if full_prompt in prompt_cache:
+                cond_i = [[t, d.copy()] for t, d in prompt_cache[full_prompt]]
+            else:
+                tokens = clip.tokenize(full_prompt, minimax_ref_items=ref_items)
+                cond_i = clip.encode_from_tokens_scheduled(tokens)
+                if ref_blocks:
+                    cond_i = node_helpers.conditioning_set_values(cond_i, {"minimax_refs": ref_blocks})
+                prompt_cache[full_prompt] = cond_i
+                cond_i = [[t, d.copy()] for t, d in cond_i]
+            combined_cond.extend(cond_i)
+
+        # 3. Pass 1 Sampling (20% -> 58%)
+        sampler = comfy.samplers.sampler_object(sampler_name)
+        sigmas_p1 = _calculate_sigmas(model, scheduler, int(steps), 1.0)
+        use_ccw = str(fuse_method) == "chained-ccw"
+
+        if use_ccw:
+            pass1_latent = _run_chained_ccw_pass(
+                model=model,
+                conditioning=combined_cond,
+                latent_image=latent,
+                base_seed=int(noise_seed),
+                sampler=sampler,
+                sigmas=sigmas_p1,
+                context_length=aligned_ctx_len,
+                context_overlap=aligned_ctx_ov,
+                anchor_strength=float(anchor_strength),
+                audio_anchor_strength=float(audio_anchor_strength),
+                audio_crossfade=int(audio_crossfade),
+                seed_offset_per_window=bool(seed_offset_per_window),
+                unique_id=unique_id,
+                stage_prefix="Sampling",
+                prog_start=0.20,
+                prog_end=0.58,
+                driven_audio_mode=bool(use_driven_audio),
+                driven_audio_strength=float(audio_driven_strength),
+            )
+        else:
+            _send_h3cc_progress(unique_id, "Sampling...", 0.25, -1, num_windows)
+            pass1_latent = _run_native_cw_pass(
+                model=model,
+                conditioning=combined_cond,
+                latent_image=latent,
+                base_seed=int(noise_seed),
+                sampler=sampler,
+                sigmas=sigmas_p1,
+                ctx_len_lat=ctx_len_lat,
+                ctx_ov_lat=ctx_ov_lat,
+                fuse_method=str(fuse_method),
+                freenoise=bool(freenoise),
+                driven_audio_mode=bool(use_driven_audio),
+                driven_audio_strength=float(audio_driven_strength),
+            )
+
+        # Preserve clean Pass 1 audio latent (prevents 2nd-pass AAC NaN corruption)
+        p1_samples = pass1_latent["samples"]
+        if isinstance(p1_samples, comfy.nested_tensor.NestedTensor):
+            p1_v, p1_a = p1_samples.unbind()
+        else:
+            p1_v, p1_a = p1_samples, None
+
+        audio_latent_for_decode = pass1_latent
+        video_latent_for_decode = pass1_latent
+
+        # 4. Pass 2 Latent Upscale (58% -> 80%) — skipped cleanly if disabled or model unconnected
+        do_upscale = bool(enable_latent_upscale) and (latent_upscale_model is not None)
+        if bool(enable_latent_upscale) and latent_upscale_model is None:
+            logging.info("[H3-Context-Chain] enable_latent_upscale=True but latent_upscale_model is not connected; skipping upscale.")
+
+        if do_upscale:
+            _send_h3cc_progress(unique_id, "Upscaling latent...", 0.60, -1, num_windows)
+            up_w = max(CANVAS_MULTIPLE, round((w_px * float(upscale_scale)) / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+            up_h = max(CANVAS_MULTIPLE, round((h_px * float(upscale_scale)) / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+
+            # Separate video latent -> upscale -> re-concat with Pass 1 audio latent
+            (up_v_dict,) = _call_comfy_node(
+                "MiniMaxH3LatentUpscaleWithModel",
+                model=latent_upscale_model,
+                samples={"samples": p1_v},
+                width=int(up_w),
+                height=int(up_h),
+            )
+            up_v_tensor = up_v_dict["samples"]
+            if p1_a is not None:
+                up_av_latent = {"samples": comfy.nested_tensor.NestedTensor((up_v_tensor, p1_a))}
+            else:
+                up_av_latent = {"samples": up_v_tensor}
+
+            sigmas_p2 = _calculate_sigmas(model, scheduler, int(upscale_steps), float(upscale_denoise))
+            if sigmas_p2.numel() > 1:
+                if use_ccw:
+                    pass2_latent = _run_chained_ccw_pass(
+                        model=model,
+                        conditioning=combined_cond,
+                        latent_image=up_av_latent,
+                        base_seed=int(noise_seed),
+                        sampler=sampler,
+                        sigmas=sigmas_p2,
+                        context_length=aligned_ctx_len,
+                        context_overlap=aligned_ctx_ov,
+                        anchor_strength=float(anchor_strength),
+                        audio_anchor_strength=float(audio_anchor_strength),
+                        audio_crossfade=int(audio_crossfade),
+                        seed_offset_per_window=bool(seed_offset_per_window),
+                        unique_id=unique_id,
+                        stage_prefix="Upscaling",
+                        prog_start=0.62,
+                        prog_end=0.80,
+                        driven_audio_mode=bool(use_driven_audio),
+                        driven_audio_strength=float(audio_driven_strength),
+                    )
+                else:
+                    _send_h3cc_progress(unique_id, "Upscaling...", 0.65, -1, num_windows)
+                    pass2_latent = _run_native_cw_pass(
+                        model=model,
+                        conditioning=combined_cond,
+                        latent_image=up_av_latent,
+                        base_seed=int(noise_seed),
+                        sampler=sampler,
+                        sigmas=sigmas_p2,
+                        ctx_len_lat=ctx_len_lat,
+                        ctx_ov_lat=ctx_ov_lat,
+                        fuse_method=str(fuse_method),
+                        freenoise=bool(freenoise),
+                        driven_audio_mode=bool(use_driven_audio),
+                        driven_audio_strength=float(audio_driven_strength),
+                    )
+                video_latent_for_decode = pass2_latent
+            else:
+                video_latent_for_decode = up_av_latent
+
+        # 5. VAE Decoding (80% -> 90%)
+        _send_h3cc_progress(unique_id, "VAE decoding...", 0.82, -1, num_windows)
+        if bool(enable_tiled_decode):
+            (images,) = _call_comfy_node(
+                "VAEDecodeTiled",
+                samples=video_latent_for_decode,
+                vae=vae_video,
+                tile_size=512,
+                overlap=64,
+                temporal_size=128,
+                temporal_overlap=8,
+            )
+        else:
+            (images,) = _call_comfy_node(
+                "VAEDecode",
+                samples=video_latent_for_decode,
+                vae=vae_video,
+            )
+
+        (audio_out,) = _call_comfy_node(
+            "VAEDecodeAudio",
+            samples=audio_latent_for_decode,
+            vae=vae_audio,
+        )
+        audio_out = _sanitize_audio(audio_out)
+
+        # 6. VideoDeflicker (90% -> 98%) — skipped cleanly if disabled or optical_flow_model unconnected
+        do_deflicker = bool(enable_deflicker) and (optical_flow_model is not None) and float(deflicker_strength) > 0.0
+        if bool(enable_deflicker) and optical_flow_model is None:
+            logging.info("[H3-Context-Chain] enable_deflicker=True but optical_flow_model is not connected; skipping deflicker.")
+
+        if do_deflicker:
+            _send_h3cc_progress(unique_id, "Deflickering...", 0.92, -1, num_windows)
+            (images,) = _call_comfy_node(
+                "VideoDeflicker",
+                optical_flow=optical_flow_model,
+                images=images,
+                strength=float(deflicker_strength),
+                direction=str(deflicker_direction),
+                threshold=float(deflicker_threshold),
+            )
+
+        _send_h3cc_progress(unique_id, "Completed", 1.0, -1, num_windows)
+        return {
+            "ui": {
+                "h3cc_resolved": [{
+                    "duration_sec": round(eff_duration_sec, 2),
+                    "aligned_frames": int(aligned_frames),
+                    "width": int(w_px),
+                    "height": int(h_px),
+                    "ctx_len": int(aligned_ctx_len),
+                    "overlap": int(aligned_ctx_ov),
+                    "from_duration_in": bool(from_duration_in),
+                    "from_ctx_len_in": bool(from_ctx_len_in),
+                    "from_overlap_in": bool(from_overlap_in),
+                }]
+            },
+            "result": (images, audio_out, float(FPS)),
+        }
+
+
+
+
+def _slice_av_tensor(obj, s_lat: int, e_lat: int, s_aud: int, e_aud: int, dev=None, copy: bool = False):
+    """Slice either a NestedTensor((video, audio)) or plain video tensor to the target window."""
+    if obj is None:
+        return None
+    if isinstance(obj, comfy.nested_tensor.NestedTensor):
+        v, a = obj.unbind()
+        sv = v[:, :, s_lat:e_lat] if v is not None else None
+        sa = a[:, :, :, s_aud:e_aud] if a is not None else None
+        if dev is not None:
+            if sv is not None:
+                sv = sv.detach().to(dev, copy=copy)
+            if sa is not None:
+                sa = sa.detach().to(dev, copy=copy)
+        return comfy.nested_tensor.NestedTensor((sv, sa))
+    sv = obj[:, :, s_lat:e_lat]
+    if dev is not None:
+        sv = sv.detach().to(dev, copy=copy)
+    return sv
+
+
+def _expand_mask_to_shape(mask, target_shape, device):
+    """Broadcast or slice a denoise_mask tensor to match target_shape (video or audio)."""
+    if mask is None:
+        return torch.ones(target_shape, dtype=torch.float32, device=device)
+    m = mask.detach().to(device=device, dtype=torch.float32)
+    while m.ndim < len(target_shape):
+        m = m.unsqueeze(1)
+    # Broadcast spatially/channel-wise if needed, keeping temporal dim exact
+    if m.shape != target_shape:
+        try:
+            m = torch.broadcast_to(m, target_shape).clone()
+        except Exception:
+            m = torch.ones(target_shape, dtype=torch.float32, device=device)
+    else:
+        m = m.clone()
+    return m
+
+
+def _create_standalone_ccw_outer_sample_wrapper(
+    context_length: int,
+    context_overlap: int,
+    anchor_strength: float = 1.0,
+    audio_anchor_strength: float = 1.0,
+    audio_crossfade: int = 2,
+    seed_offset_per_window: bool = True,
+    split_conds_to_windows: bool = True,
+):
+    """Build a WrappersMP.OUTER_SAMPLE wrapper for sequential Chained Context Windows (CCW)."""
+    v_mask_val = float(max(0.0, min(1.0, 1.0 - float(anchor_strength))))
+    a_mask_val = float(max(0.0, min(1.0, 1.0 - float(audio_anchor_strength))))
+
+    def h3_ccw_outer_sample_wrapper(
+        executor,
+        noise,
+        latent_image,
+        sampler,
+        sigmas,
+        denoise_mask=None,
+        callback=None,
+        disable_pbar=False,
+        seed=None,
+        **kwargs,
+    ):
+        latent_shapes = kwargs.get("latent_shapes", None)
+        was_packed = False
+        unpack_fn = getattr(comfy.nested_tensor, "unpack_latents", None)
+        pack_fn = getattr(comfy.nested_tensor, "pack_latents", None)
+
+        is_av = isinstance(latent_image, comfy.nested_tensor.NestedTensor)
+        if is_av:
+            full_v, full_a = latent_image.unbind()
+        elif (
+            latent_shapes is not None
+            and isinstance(latent_shapes, (list, tuple))
+            and len(latent_shapes) == 2
+            and len(latent_shapes[0]) == 5
+            and callable(unpack_fn)
+            and callable(pack_fn)
+            and isinstance(latent_image, torch.Tensor)
+            and latent_image.ndim < 5
+        ):
+            full_v, full_a = unpack_fn(latent_image, latent_shapes)
+            is_av = True
+            was_packed = True
+        else:
+            full_v, full_a = latent_image, None
+
+        if full_v is None or not isinstance(full_v, torch.Tensor) or full_v.ndim < 5:
+            return executor(
+                noise, latent_image, sampler, sigmas,
+                denoise_mask=denoise_mask, callback=callback, disable_pbar=disable_pbar, seed=seed,
+                **kwargs,
+            )
+
+        total_lat = int(full_v.shape[2])
+        total_aud = int(full_a.shape[-1]) if full_a is not None else 0
+
+        k_blocks = max(0, (total_lat - 2) // 5)
+        est_total_frames = k_blocks * 17 + 5
+        info = compute_h3_static_windows(est_total_frames, context_length, context_overlap)
+        windows = info["windows"]
+        num_windows = len(windows)
+
+        # Single window fits natively: pass straight through with zero overhead
+        if num_windows <= 1:
+            return executor(
+                noise, latent_image, sampler, sigmas,
+                denoise_mask=denoise_mask, callback=callback, disable_pbar=disable_pbar, seed=seed,
+                **kwargs,
+            )
+
+        unpacked_noise = noise
+        if was_packed and isinstance(noise, torch.Tensor) and noise.ndim < 5:
+            try:
+                nv, na = unpack_fn(noise, latent_shapes)
+                unpacked_noise = comfy.nested_tensor.NestedTensor((nv, na))
+            except Exception:
+                unpacked_noise = None
+
+        in_v_mask = None
+        in_a_mask = None
+        if denoise_mask is not None:
+            if isinstance(denoise_mask, comfy.nested_tensor.NestedTensor):
+                in_v_mask, in_a_mask = denoise_mask.unbind()
+            elif was_packed and isinstance(denoise_mask, torch.Tensor) and denoise_mask.ndim < 5:
+                try:
+                    in_v_mask, in_a_mask = unpack_fn(denoise_mask, latent_shapes)
+                except Exception:
+                    in_v_mask = denoise_mask
+            else:
+                in_v_mask = denoise_mask
+
+        out_v = full_v.detach().to("cpu", copy=True)
+        out_a = full_a.detach().to("cpu", copy=True) if full_a is not None else None
+
+        guider = getattr(executor, "class_obj", None)
+        orig_conds = getattr(guider, "conds", None) if guider is not None else None
+        dev = full_v.device if full_v.device.type != "meta" else comfy.model_management.intermediate_device()
+        base_seed = int(seed) if seed is not None else 0
+
+        prev_e_lat = 0
+        prev_e_aud = 0
+
+        try:
+            for i, (s_lat, e_lat) in enumerate(windows):
+                s_blk = s_lat // 5
+                e_blk = max(0, (e_lat - 2) // 5)
+                s_frame = s_blk * 17
+                e_frame = e_blk * 17 + 5
+
+                if is_av and total_aud > 0:
+                    s_aud = min(total_aud, max(0, int(round(s_frame * AUDIO_LATENT_FPS / FPS))))
+                    if e_lat >= total_lat:
+                        e_aud = total_aud
+                    else:
+                        e_aud = min(total_aud, max(s_aud + 1, int(round(e_frame * AUDIO_LATENT_FPS / FPS))))
+                else:
+                    s_aud, e_aud = 0, 0
+
+                win_v = full_v[:, :, s_lat:e_lat].detach().to(dev, copy=True)
+                win_a = full_a[:, :, :, s_aud:e_aud].detach().to(dev, copy=True) if is_av else None
+
+                ov_lat = max(0, prev_e_lat - s_lat) if i > 0 else 0
+                ov_aud = max(0, prev_e_aud - s_aud) if (i > 0 and is_av) else 0
+
+                # Build per-window denoise_mask (preserving any upstream video/audio mask such as Audio-Driven)
+                win_v_mask_in = in_v_mask[:, :, s_lat:e_lat] if (in_v_mask is not None and in_v_mask.ndim >= 3 and in_v_mask.shape[2] >= e_lat) else in_v_mask
+                win_a_mask_in = in_a_mask[:, :, :, s_aud:e_aud] if (in_a_mask is not None and in_a_mask.ndim >= 4 and in_a_mask.shape[-1] >= e_aud) else in_a_mask
+
+                need_mask = (i > 0 and ov_lat > 0) or (denoise_mask is not None)
+                win_mask = None
+                if need_mask:
+                    v_m_shape = (win_v.shape[0], 1, win_v.shape[2], 1, 1) if win_v_mask_in is None else tuple(win_v_mask_in.shape)
+                    v_mask = _expand_mask_to_shape(win_v_mask_in, v_m_shape, dev)
+                    if i > 0 and ov_lat > 0:
+                        win_v[:, :, :ov_lat] = out_v[:, :, s_lat:prev_e_lat].to(device=dev, dtype=win_v.dtype)
+                        v_mask[:, :, :ov_lat] = torch.clamp(v_mask[:, :, :ov_lat], max=v_mask_val)
+
+                    if is_av and win_a is not None:
+                        a_m_shape = (win_a.shape[0], 1, 1, win_a.shape[-1]) if win_a_mask_in is None else tuple(win_a_mask_in.shape)
+                        a_mask = _expand_mask_to_shape(win_a_mask_in, a_m_shape, dev)
+                        if i > 0 and ov_aud > 0:
+                            win_a[:, :, :, :ov_aud] = out_a[:, :, :, s_aud:prev_e_aud].to(device=dev, dtype=win_a.dtype)
+                            a_mask[:, :, :, :ov_aud] = torch.clamp(a_mask[:, :, :, :ov_aud], max=a_mask_val)
+                        win_mask = comfy.nested_tensor.NestedTensor((v_mask, a_mask))
+                    else:
+                        win_mask = v_mask
+
+                win_samples = comfy.nested_tensor.NestedTensor((win_v, win_a)) if is_av else win_v
+                win_seed = base_seed + (i if seed_offset_per_window else 0)
+
+                if seed_offset_per_window or unpacked_noise is None:
+                    win_noise = _prepare_window_noise(None, win_samples, win_seed)
+                else:
+                    win_noise = _slice_av_tensor(unpacked_noise, s_lat, e_lat, s_aud, e_aud, dev=dev, copy=True)
+
+                # Optionally split multi-entry conditionings across windows
+                if split_conds_to_windows and guider is not None and isinstance(orig_conds, dict):
+                    win_conds = {}
+                    for k, clist in orig_conds.items():
+                        if isinstance(clist, list) and len(clist) > 1:
+                            if len(clist) == num_windows:
+                                win_conds[k] = [clist[i]]
+                            else:
+                                c_idx = min(len(clist) - 1, int(round(i * (len(clist) - 1) / max(1, num_windows - 1))))
+                                win_conds[k] = [clist[c_idx]]
+                        else:
+                            win_conds[k] = clist
+                    guider.conds = win_conds
+
+                win_kwargs = dict(kwargs)
+                win_shapes = [win_v.shape, win_a.shape] if (is_av and win_a is not None) else [win_v.shape]
+                if "latent_shapes" in win_kwargs and win_kwargs["latent_shapes"] is not None:
+                    win_kwargs["latent_shapes"] = win_shapes
+
+                exec_samples = win_samples
+                exec_noise = win_noise
+                exec_mask = win_mask
+                if was_packed and is_av and callable(pack_fn):
+                    exec_samples, _ = pack_fn((win_v, win_a)) if isinstance(pack_fn((win_v, win_a)), tuple) else (pack_fn((win_v, win_a)), None)
+                    nv_w, na_w = win_noise.unbind()
+                    pk_n = pack_fn((nv_w, na_w))
+                    exec_noise = pk_n[0] if isinstance(pk_n, tuple) else pk_n
+                    if win_mask is not None and isinstance(win_mask, comfy.nested_tensor.NestedTensor):
+                        mv_w, ma_w = win_mask.unbind()
+                        pk_m = pack_fn((mv_w, ma_w))
+                        exec_mask = pk_m[0] if isinstance(pk_m, tuple) else pk_m
+
+                logging.info(
+                    "[H3-Context-Chain (Standalone)] CCW W%d/%d | lat [%d:%d] (ov=%d) | aud [%d:%d] (ov=%d) | seed=%d",
+                    i + 1, num_windows, s_lat, e_lat, ov_lat, s_aud, e_aud, ov_aud, win_seed,
+                )
+
+                res = executor(
+                    exec_noise,
+                    exec_samples,
+                    sampler,
+                    sigmas,
+                    denoise_mask=exec_mask,
+                    callback=callback,
+                    disable_pbar=disable_pbar,
+                    seed=win_seed,
+                    **win_kwargs,
+                )
+
+                if is_av and isinstance(res, comfy.nested_tensor.NestedTensor):
+                    res_v, res_a = res.unbind()
+                elif was_packed and is_av and callable(unpack_fn) and isinstance(res, torch.Tensor) and res.ndim < 5:
+                    res_v, res_a = unpack_fn(res, win_shapes)
+                else:
+                    res_v, res_a = res, None
+
+                res_v_cpu = res_v.detach().to("cpu")
+                res_a_cpu = res_a.detach().to("cpu") if res_a is not None else None
+
+                if i == 0:
+                    out_v[:, :, s_lat:e_lat] = res_v_cpu
+                    if is_av and out_a is not None and res_a_cpu is not None:
+                        out_a[:, :, :, s_aud:e_aud] = res_a_cpu
+                else:
+                    out_v[:, :, prev_e_lat:e_lat] = res_v_cpu[:, :, ov_lat:]
+                    if is_av and out_a is not None and res_a_cpu is not None:
+                        cf = min(int(audio_crossfade), ov_aud, prev_e_aud - s_aud)
+                        if cf > 0:
+                            w_fade = torch.linspace(0.0, 1.0, steps=cf + 2, dtype=out_a.dtype)[1:-1].view(1, 1, 1, cf)
+                            old_tail = out_a[:, :, :, prev_e_aud - cf : prev_e_aud]
+                            new_tail = res_a_cpu[:, :, :, ov_aud - cf : ov_aud]
+                            out_a[:, :, :, prev_e_aud - cf : prev_e_aud] = old_tail * (1.0 - w_fade) + new_tail * w_fade
+                        out_a[:, :, :, prev_e_aud:e_aud] = res_a_cpu[:, :, :, ov_aud:]
+
+                prev_e_lat = e_lat
+                prev_e_aud = e_aud
+
+                del res, res_v, res_a, win_samples, win_v, win_a, win_noise, win_mask
+                comfy.model_management.soft_empty_cache()
+        finally:
+            if guider is not None and orig_conds is not None:
+                guider.conds = orig_conds
+
+        if is_av:
+            if was_packed and callable(pack_fn):
+                pk_out = pack_fn((out_v.to(full_v.device), out_a.to(full_a.device)))
+                return pk_out[0] if isinstance(pk_out, tuple) else pk_out
+            return comfy.nested_tensor.NestedTensor((out_v.to(full_v.device), out_a.to(full_a.device)))
+        return out_v.to(full_v.device)
+
+    return h3_ccw_outer_sample_wrapper
+
+
+class ComfyUIH3ContextChainStandalone:
+    """Standalone MODEL -> MODEL patch node adding Chained Context Windows (CCW) to native MiniMax-H3 workflows."""
+
+    WRAPPER_KEY = "h3_context_chain_ccw"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        fuse_list = ["chained-ccw"] + list(
+            getattr(comfy.context_windows.ContextFuseMethods, "LIST_STATIC", ["pyramid", "overlap-linear", "flat", "relative"])
+        )
+        return {
+            "required": {
+                "model": ("MODEL", {"tooltip": "MiniMax H3 model to patch (drop-in replacement for MiniMaxH3ContextWindows)."}),
+                "context_length": ("INT", {
+                    "default": 124,
+                    "min": 22,
+                    "max": nodes.MAX_RESOLUTION,
+                    "step": 17,
+                    "tooltip": "Window length in frames (snapped to H3's 17k+5 grid).",
+                }),
+                "context_overlap": ("INT", {
+                    "default": 39,
+                    "min": 5,
+                    "max": nodes.MAX_RESOLUTION,
+                    "step": 17,
+                    "tooltip": "Overlap between adjacent windows in frames (17k+5 grid).",
+                }),
+                "fuse_method": (fuse_list, {
+                    "default": "chained-ccw",
+                    "tooltip": "'chained-ccw' runs sequential non-averaging windows; other modes use ComfyUI native Context Windows.",
+                }),
+                "freenoise": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "Enable FreeNoise (used in native Context Windows modes).",
+                }),
+                "split_conds_to_windows": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": "Distribute combined conditionings across windows (works in both CCW and native modes).",
+                }),
+                "anchor_strength": ("FLOAT", {
+                    "default": 1.0,
+                    "min": 0.0,
+                    "max": 1.0,
+                    "step": 0.05,
+                    "tooltip": "[chained-ccw] Video overlap lock strength (1.0 = exact lock, zero ghosting).",
+                }),
+                "audio_anchor_strength": ("FLOAT", {
+                    "default": 1.0,
+                    "min": 0.0,
+                    "max": 1.0,
+                    "step": 0.05,
+                    "tooltip": "[chained-ccw] Audio overlap lock strength (1.0 = exact lock).",
+                }),
+                "audio_crossfade": ("INT", {
+                    "default": 2,
+                    "min": 0,
+                    "max": 16,
+                    "step": 1,
+                    "tooltip": "[chained-ccw] Audio latent boundary crossfade tokens (0 = hard splice).",
+                }),
+                "seed_offset_per_window": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": "[chained-ccw] Increment seed (+1) per window. Disable to slice upstream noise directly.",
+                }),
+            }
+        }
+
+    RETURN_TYPES = ("MODEL",)
+    RETURN_NAMES = ("model",)
+    FUNCTION = "apply"
+    CATEGORY = "model/conditioning/minimax"
+    DESCRIPTION = (
+        "Standalone MODEL patch node for MiniMax-H3 that adds sequential Chained Context Windows (chained-ccw) "
+        "alongside native Context Windows methods. Drop-in compatible with native conditioners, samplers, and Audio-Driven workflows."
+    )
+
+    def apply(
+        self,
+        model,
+        context_length=124,
+        context_overlap=39,
+        fuse_method="chained-ccw",
+        freenoise=False,
+        split_conds_to_windows=True,
+        anchor_strength=1.0,
+        audio_anchor_strength=1.0,
+        audio_crossfade=2,
+        seed_offset_per_window=True,
+    ):
+        from comfy.patcher_extension import WrappersMP
+
+        m = model.clone()
+        aligned_ctx_len = align_frame_count(max(22, int(context_length)))
+        aligned_ctx_ov = align_frame_count(max(5, int(context_overlap)))
+        max_ov = max(5, aligned_ctx_len - 17)
+        if aligned_ctx_ov > max_ov:
+            aligned_ctx_ov = max_ov
+
+        # Always clear any prior CCW wrapper before applying the selected mode
+        if hasattr(m, "remove_wrappers_with_key"):
+            m.remove_wrappers_with_key(WrappersMP.OUTER_SAMPLE, self.WRAPPER_KEY)
+
+        if str(fuse_method) == "chained-ccw":
+            # Strip any native context_handler to avoid double-slicing
+            m.model_options.pop("context_handler", None)
+            wrapper = _create_standalone_ccw_outer_sample_wrapper(
+                context_length=aligned_ctx_len,
+                context_overlap=aligned_ctx_ov,
+                anchor_strength=float(anchor_strength),
+                audio_anchor_strength=float(audio_anchor_strength),
+                audio_crossfade=int(audio_crossfade),
+                seed_offset_per_window=bool(seed_offset_per_window),
+                split_conds_to_windows=bool(split_conds_to_windows),
+            )
+            m.add_wrapper_with_key(WrappersMP.OUTER_SAMPLE, self.WRAPPER_KEY, wrapper)
+            logging.info(
+                "[H3-Context-Chain (Standalone)] Patched MODEL with chained-ccw (len=%df, ov=%df, anchor_v=%.2f, anchor_a=%.2f, fade=%d)",
+                aligned_ctx_len, aligned_ctx_ov, float(anchor_strength), float(audio_anchor_strength), int(audio_crossfade),
+            )
+        else:
+            ctx_len_lat = video_latent_t(aligned_ctx_len)
+            ctx_ov_lat = max(0, min(video_latent_t(aligned_ctx_ov), ctx_len_lat - 5))
+            m.model_options["context_handler"] = comfy.context_windows.IndexListContextHandler(
+                context_schedule=comfy.context_windows.get_matching_context_schedule(
+                    comfy.context_windows.ContextSchedules.STATIC_STANDARD
+                ),
+                fuse_method=comfy.context_windows.get_matching_fuse_method(str(fuse_method)),
+                context_length=ctx_len_lat,
+                context_overlap=ctx_ov_lat,
+                context_stride=1,
+                closed_loop=False,
+                dim=2,
+                freenoise=bool(freenoise),
+                cond_retain_index_list=[],
+                split_conds_to_windows=bool(split_conds_to_windows),
+                latent_retain_index_list=[],
+                causal_window_fix=False,
+            )
+            comfy.context_windows.create_prepare_sampling_wrapper(m)
+            if bool(freenoise):
+                comfy.context_windows.create_sampler_sample_wrapper(m)
+            logging.info(
+                "[H3-Context-Chain (Standalone)] Patched MODEL with native %s (len=%df/%dlat, ov=%df/%dlat, freenoise=%s)",
+                str(fuse_method), aligned_ctx_len, ctx_len_lat, aligned_ctx_ov, ctx_ov_lat, bool(freenoise),
+            )
+
+        return (m,)
+
+
+NODE_CLASS_MAPPINGS = {
+    "ComfyUIH3ContextChain": ComfyUIH3ContextChain,
+    "ComfyUIH3ContextChainStandalone": ComfyUIH3ContextChainStandalone,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "ComfyUIH3ContextChain": "ComfyUI-H3-Context-Chain",
+    "ComfyUIH3ContextChainStandalone": "ComfyUI-H3-Context-Chain (Standalone)",
+}

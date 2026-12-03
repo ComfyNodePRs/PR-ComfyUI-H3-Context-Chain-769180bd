@@ -1,0 +1,3636 @@
+import { app } from "../../scripts/app.js";
+import { api } from "../../scripts/api.js";
+
+const TARGET_NODE = "ComfyUIH3ContextChain";
+const AIO_NODE = "ComfyUIH3ContextChain";
+const TARGET_NODES = new Set([TARGET_NODE]);
+const PROP_KEY = "h3ContextChainState";
+const FPS = 24;
+const DEFAULT_W = 520;
+const MIN_W = 400;
+const DEFAULT_H = 600;
+const MIN_DOM_H = 340;
+const MIN_TL_H = 36;
+const MAX_TL_H = 220;
+const DEFAULT_TL_H = 74;
+const MIN_CARD_TA_H = 38;
+const MAX_CARD_TA_H = 420;
+const DEFAULT_CARD_TA_H = 56;
+
+const COMPACT_WIDGET_NAMES = [
+    "duration_sec",
+    "width",
+    "height",
+    "context_length",
+    "context_overlap",
+    "ref_image_size",
+    "prompt_join_mode",
+    "fuse_method",
+    "freenoise",
+    "sampler_name",
+    "scheduler",
+    "steps",
+    "noise_seed",
+    "control_after_generate",
+    "anchor_strength",
+    "audio_anchor_strength",
+    "audio_crossfade",
+    "seed_offset_per_window",
+    "enable_latent_upscale",
+    "upscale_scale",
+    "upscale_steps",
+    "upscale_denoise",
+    "enable_tiled_decode",
+    "enable_deflicker",
+    "deflicker_strength",
+    "deflicker_direction",
+    "deflicker_threshold",
+    "prompts_state",
+    "audio_mode",
+    "audio_driven_strength",
+];
+
+// Dynamic auto-grow input groups: start with _1, grow up to max as connected
+const DYNAMIC_GROUPS = [
+    { prefix: "prompt_", type: "STRING", max: 9 },
+    { prefix: "ref_image_", type: "IMAGE", max: 9 },
+    { prefix: "ref_video_", type: "IMAGE", max: 3 },
+    { prefix: "ref_video_audio_", type: "AUDIO", max: 3 },
+    { prefix: "ref_audio_", type: "AUDIO", max: 3 },
+];
+
+const SLOT_PATTERN = /^(model|clip|vae_video|vae_audio|latent_upscale_model|optical_flow_model|width_in|height_in|duration_in|ctx_len_in|overlap_in|prompt_global|prompt_\d+|ref_image_\d+|ref_video_\d+|ref_video_audio_\d+|ref_audio_\d+|image|audio|fps)$/i;
+
+// =========================================================================
+// H3 Frame / Latent / Static-Standard Window Math (exact native parity)
+// =========================================================================
+
+function clampNum(val, minVal, maxVal, fallback = 0) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(maxVal, Math.max(minVal, n));
+}
+
+function alignFrameCount(n) {
+    let f = Math.max(5, Math.round(Number(n) || 5));
+    while (f % 17 !== 5) f += 1;
+    return f;
+}
+
+function snapToH3Grid(n, minVal) {
+    const base = Math.max(minVal, Math.round(Number(n) || minVal));
+    const k = Math.max(0, Math.round((base - 5) / 17));
+    return Math.max(minVal, k * 17 + 5);
+}
+
+function snapMultiple(n, mult, minVal, maxVal) {
+    const v = clampNum(n, minVal, maxVal, minVal);
+    return Math.max(minVal, Math.min(maxVal, Math.round(v / mult) * mult));
+}
+
+function videoLatentT(frameCount) {
+    return frameCount <= 5 ? 2 : Math.floor((frameCount - 5) / 17) * 5 + 2;
+}
+
+function computeH3Windows(durationSec, contextLength, contextOverlap, exactFramesOverride = null) {
+    const rawFrames =
+        exactFramesOverride !== null && Number.isFinite(exactFramesOverride) && exactFramesOverride > 0
+            ? Math.max(5, Math.round(exactFramesOverride))
+            : Math.max(5, Math.round((Number(durationSec) || 5) * FPS));
+    const totalFrames = alignFrameCount(rawFrames);
+    const totalLat = videoLatentT(totalFrames);
+
+    const ctxLenFrames = alignFrameCount(Math.max(22, Number(contextLength) || 124));
+    let ctxOvFrames = alignFrameCount(Math.max(5, Number(contextOverlap) || 39));
+    const maxOvFrames = Math.max(5, ctxLenFrames - 17);
+    if (ctxOvFrames > maxOvFrames) ctxOvFrames = maxOvFrames;
+
+    const ctxLenLat = videoLatentT(ctxLenFrames);
+    const ctxOvLat = Math.max(0, Math.min(videoLatentT(ctxOvFrames), ctxLenLat - 5));
+
+    const windows = [];
+    if (totalLat <= ctxLenLat) {
+        windows.push({ startLat: 0, endLat: totalLat });
+    } else {
+        const delta = Math.max(1, ctxLenLat - ctxOvLat);
+        for (let startIdx = 0; startIdx < totalLat; startIdx += delta) {
+            const ending = startIdx + ctxLenLat;
+            if (ending >= totalLat) {
+                const finalDelta = ending - totalLat;
+                const finalStart = Math.max(0, startIdx - finalDelta);
+                windows.push({
+                    startLat: finalStart,
+                    endLat: Math.min(totalLat, finalStart + ctxLenLat),
+                });
+                break;
+            }
+            windows.push({ startLat: startIdx, endLat: ending });
+        }
+    }
+
+    const totalSec = totalFrames / FPS;
+    const mapped = windows.map((w, idx) => {
+        const startRatio = totalLat > 0 ? w.startLat / totalLat : 0;
+        const endRatio = totalLat > 0 ? w.endLat / totalLat : 1;
+        const startFrame = Math.round(startRatio * totalFrames);
+        const endFrame = Math.round(endRatio * totalFrames);
+        return {
+            index: idx,
+            startLat: w.startLat,
+            endLat: w.endLat,
+            startRatio,
+            endRatio,
+            startFrame,
+            endFrame,
+            startSec: startFrame / FPS,
+            endSec: endFrame / FPS,
+        };
+    });
+
+    const deltaLat = Math.max(1, ctxLenLat - ctxOvLat);
+    let pullbackLat = 0;
+    let tailExtraFrames = 0;
+    if (mapped.length >= 2) {
+        const prev = mapped[mapped.length - 2];
+        const last = mapped[mapped.length - 1];
+        const expectedStart = prev.startLat + deltaLat;
+        pullbackLat = Math.max(0, expectedStart - last.startLat);
+        tailExtraFrames = Math.max(0, last.endFrame - prev.endFrame);
+    }
+
+    return {
+        totalFrames,
+        totalLat,
+        totalSec,
+        ctxLenFrames,
+        ctxOvFrames,
+        ctxLenLat,
+        ctxOvLat,
+        deltaLat,
+        pullbackLat,
+        tailExtraFrames,
+        tailExtraSec: tailExtraFrames / FPS,
+        windows: mapped,
+    };
+}
+
+function framesToExactDurSec(targetFrames) {
+    const ideal = targetFrames / FPS;
+    const cands1 = [
+        Number(ideal.toFixed(1)),
+        Number((ideal - 0.1).toFixed(1)),
+        Number((ideal + 0.1).toFixed(1)),
+    ];
+    for (const d of cands1) {
+        if (d >= 0.2 && alignFrameCount(Math.round(d * FPS)) === targetFrames) {
+            return d;
+        }
+    }
+    for (let step = -5; step <= 5; step++) {
+        const d = Number((ideal + step * 0.01).toFixed(2));
+        if (d >= 0.2 && alignFrameCount(Math.round(d * FPS)) === targetFrames) {
+            return d;
+        }
+    }
+    return Number(ideal.toFixed(2));
+}
+
+function computeFitOptions(layout, durLinked, winLinked = false) {
+    if (!layout || layout.pullbackLat <= 0 || layout.windows.length < 2) {
+        return null;
+    }
+    const n = layout.windows.length;
+    const options = [];
+
+    // Fit Window (keep current duration, adjust Ctx Len / Overlap to 0 pullback)
+    const K = Math.floor((layout.totalFrames - 5) / 17);
+    const curL = Math.floor((layout.ctxLenFrames - 5) / 17);
+    const curO = Math.floor((layout.ctxOvFrames - 5) / 17);
+
+    const findBestWinFit = (minO, minLFloor) => {
+        let best = null;
+        const minL = Math.max(minLFloor, curL - 2);
+        const maxL = Math.min(21, curL + 4);
+        for (let L = minL; L <= maxL; L++) {
+            if (L >= K) continue;
+            for (let O = minO; O < L; O++) {
+                const stride = L - O;
+                if (stride <= 0) continue;
+                if ((K - L) % stride !== 0) continue;
+                const winCount = 1 + (K - L) / stride;
+                if (winCount < 2 || winCount > 16) continue;
+                // Avoid over-fragmented overlaps (> 50% of window length)
+                if (O > L * 0.5) continue;
+                // Prefer wider overlap (>= 39f), avoid shrinking window length or inflating window count
+                const shrinkPen = L < curL ? (curL - L) * 3.0 : (L - curL) * 1.4;
+                const ovPen = Math.abs(O - curO) * 1.0 + (O < 2 ? 2.0 : 0.0);
+                const winPen = winCount > n ? (winCount - n) * 1.8 : (n - winCount) * 0.4;
+                const score = shrinkPen + ovPen + winPen;
+                if (!best || score < best.score) {
+                    best = {
+                        score,
+                        winCount,
+                        ctxLenFrames: L * 17 + 5,
+                        ctxOvFrames: O * 17 + 5,
+                    };
+                }
+            }
+        }
+        return best;
+    };
+
+    // Prefer overlap >= 39f (O >= 2, ~1.6s) and avoid shrinking context_length / increasing seam count
+    const bestWin = !winLinked
+        ? (findBestWinFit(2, 5) || findBestWinFit(2, 3) || findBestWinFit(1, 3) || findBestWinFit(0, 2))
+        : null;
+    if (bestWin) {
+        options.push({
+            kind: "window",
+            label: `Fit Win ${bestWin.ctxLenFrames}/${bestWin.ctxOvFrames} (${bestWin.winCount}W)`,
+            title: `Keep ${layout.totalSec.toFixed(1)}s and set Ctx Len=${bestWin.ctxLenFrames}f, Overlap=${bestWin.ctxOvFrames}f for exact ${bestWin.winCount} windows`,
+            ctxLenFrames: bestWin.ctxLenFrames,
+            ctxOvFrames: bestWin.ctxOvFrames,
+        });
+    }
+
+    return options.length > 0 ? options : null;
+}
+
+// =========================================================================
+// Dynamic Auto-Grow Input Slots (1 -> 2 -> 3 ... on connect, trim on disconnect)
+// =========================================================================
+
+function syncDynamicInputs(node) {
+    if (!node || !Array.isArray(node.inputs)) return false;
+    let changed = false;
+
+    // Remove legacy `length_in` slot if present from older saved workflows
+    for (let i = node.inputs.length - 1; i >= 0; i--) {
+        if (node.inputs[i]?.name === "length_in") {
+            node.removeInput(i);
+            changed = true;
+        }
+    }
+
+    for (const grp of DYNAMIC_GROUPS) {
+        const regex = new RegExp(`^${grp.prefix}(\\d+)$`);
+        const matching = [];
+        for (let i = 0; i < node.inputs.length; i++) {
+            const inp = node.inputs[i];
+            if (!inp || typeof inp.name !== "string") continue;
+            const m = inp.name.match(regex);
+            if (m) {
+                matching.push({ idx: i, num: parseInt(m[1], 10), inp });
+            }
+        }
+        matching.sort((a, b) => a.num - b.num);
+
+        // Highest connected slot number
+        let maxConnected = 0;
+        for (const item of matching) {
+            if (item.inp.link != null && item.num > maxConnected) {
+                maxConnected = item.num;
+            }
+        }
+        const desiredMax = Math.min(grp.max, Math.max(1, maxConnected + 1));
+
+        // Remove trailing unconnected slots above desiredMax (from highest down)
+        for (let k = matching.length - 1; k >= 0; k--) {
+            const item = matching[k];
+            if (item.num > desiredMax && item.inp.link == null) {
+                const curIdx = node.inputs.indexOf(item.inp);
+                if (curIdx >= 0) {
+                    node.removeInput(curIdx);
+                    changed = true;
+                }
+            }
+        }
+
+        // Add missing slots up to desiredMax
+        const existingNums = new Set();
+        for (const inp of node.inputs) {
+            const m = inp?.name?.match?.(regex);
+            if (m) existingNums.add(parseInt(m[1], 10));
+        }
+
+        for (let num = 1; num <= desiredMax; num++) {
+            if (!existingNums.has(num)) {
+                node.addInput(`${grp.prefix}${num}`, grp.type);
+                changed = true;
+            }
+        }
+    }
+
+    if (changed) {
+        node.setDirtyCanvas?.(true, true);
+        app.graph?.setDirtyCanvas?.(true, true);
+    }
+    return changed;
+}
+
+// =========================================================================
+// Read Upstream Linked Primitive Value (for live duration/width/height preview)
+// =========================================================================
+
+function getInputSlot(node, name) {
+    return node?.inputs?.find((inp) => inp && inp.name === name) || null;
+}
+
+function isInputConnected(node, name) {
+    const slot = getInputSlot(node, name);
+    if (!slot || slot.link == null) return false;
+
+    const graph = node?.graph || app.graph;
+    if (!graph) return true;
+
+    let curSlot = slot;
+    let expectedType = String(slot.type || "*");
+    const visited = new Set();
+
+    for (let depth = 0; depth < 16; depth++) {
+        if (!curSlot || curSlot.link == null) return false;
+        const link = getGraphLink(graph, curSlot.link);
+        if (!link) return false;
+
+        const originNode = graph.getNodeById?.(link.origin_id);
+        if (!originNode || visited.has(originNode.id)) return false;
+        visited.add(originNode.id);
+
+        const mode = Number(originNode.mode ?? 0);
+        // LiteGraph.NEVER (2) = Muted -> output is inactive
+        if (mode === 2) return false;
+
+        const typeStr = String(originNode.type || originNode.comfyClass || "").toLowerCase();
+        const isReroute =
+            typeStr === "reroute" ||
+            typeStr.includes("reroute") ||
+            ((!originNode.widgets || originNode.widgets.length === 0) &&
+                Array.isArray(originNode.inputs) &&
+                originNode.inputs.length === 1 &&
+                originNode.inputs[0]?.link != null);
+
+        if (isReroute) {
+            const nextSlot = originNode.inputs?.[0];
+            if (!nextSlot || nextSlot.link == null) return false;
+            curSlot = nextSlot;
+            continue;
+        }
+
+        // KJNodes / virtual GetNode -> matching SetNode
+        if (typeStr === "getnode" || typeStr.startsWith("getnode")) {
+            const varName = String(originNode.widgets?.[0]?.value ?? originNode.widgets_values?.[0] ?? "").trim();
+            if (varName && Array.isArray(graph._nodes)) {
+                const setNode = graph._nodes.find((n) => {
+                    if (!n) return false;
+                    const nt = String(n.type || n.comfyClass || "").toLowerCase();
+                    if (!nt.startsWith("setnode")) return false;
+                    const sv = String(n.widgets?.[0]?.value ?? n.widgets_values?.[0] ?? "").trim();
+                    return sv === varName;
+                });
+                if (!setNode || Number(setNode.mode ?? 0) === 2) return false;
+                const setInp = setNode.inputs?.find((inp) => inp && inp.link != null);
+                if (!setInp) return false;
+                curSlot = setInp;
+                continue;
+            }
+            return false;
+        }
+
+        // LiteGraph.BYPASS (4) -> passes through matching-type connected input, otherwise inactive (e.g. bypassed LoadAudio)
+        if (mode === 4) {
+            const outType = String(originNode.outputs?.[link.origin_slot]?.type || expectedType || "*");
+            const passInp = originNode.inputs?.find((inp) => {
+                if (!inp || inp.link == null) return false;
+                const inType = String(inp.type || "*");
+                return outType === "*" || inType === "*" || inType === outType;
+            });
+            if (!passInp) return false;
+            expectedType = outType;
+            curSlot = passInp;
+            continue;
+        }
+
+        return true;
+    }
+    return false;
+}
+
+function getGraphLink(graph, linkId) {
+    if (!graph || linkId == null) return null;
+    const links = graph.links;
+    if (!links) return null;
+    if (links instanceof Map) {
+        return links.get(linkId) || links.get(Number(linkId)) || links.get(String(linkId)) || null;
+    }
+    if (typeof links.get === "function") {
+        return links.get(linkId) || links.get(Number(linkId)) || null;
+    }
+    return links[linkId] || links[String(linkId)] || null;
+}
+
+function tryReadLinkedNumber(node, inputName) {
+    const graph = node?.graph || app.graph;
+    if (!graph) return null;
+
+    let curNode = node;
+    let curSlot = getInputSlot(curNode, inputName);
+    let link = null;
+    const visited = new Set();
+
+    // Traverse through Reroute / passthrough nodes up to 12 hops
+    for (let depth = 0; depth < 12; depth++) {
+        if (!curSlot || curSlot.link == null) return null;
+        link = getGraphLink(graph, curSlot.link);
+        if (!link) return null;
+
+        const originNode = graph.getNodeById?.(link.origin_id);
+        if (!originNode || visited.has(originNode.id)) return null;
+        visited.add(originNode.id);
+
+        const typeStr = String(originNode.type || originNode.comfyClass || "").toLowerCase();
+        const isReroute =
+            typeStr === "reroute" ||
+            typeStr.includes("reroute") ||
+            ((!originNode.widgets || originNode.widgets.length === 0) &&
+                Array.isArray(originNode.inputs) &&
+                originNode.inputs.length === 1 &&
+                originNode.inputs[0]?.link != null);
+
+        if (isReroute && originNode.inputs?.[0]?.link != null) {
+            curNode = originNode;
+            curSlot = originNode.inputs[0];
+            continue;
+        }
+
+        // Traverse KJNodes / virtual GetNode -> matching SetNode
+        if (typeStr === "getnode" || typeStr.startsWith("getnode")) {
+            const varName = String(originNode.widgets?.[0]?.value ?? originNode.widgets_values?.[0] ?? "").trim();
+            if (varName && Array.isArray(graph._nodes)) {
+                const setNode = graph._nodes.find((n) => {
+                    if (!n) return false;
+                    const nt = String(n.type || n.comfyClass || "").toLowerCase();
+                    if (!nt.startsWith("setnode")) return false;
+                    const sv = String(n.widgets?.[0]?.value ?? n.widgets_values?.[0] ?? "").trim();
+                    return sv === varName;
+                });
+                const setInp = setNode?.inputs?.find((inp) => inp && inp.link != null);
+                if (setNode && setInp) {
+                    curNode = setNode;
+                    curSlot = setInp;
+                    continue;
+                }
+            }
+        }
+
+        // Extract numeric value strictly from pure primitive/constant nodes OR
+        // widgets whose name explicitly matches the connected output slot name.
+        // (Avoids picking unrelated widgets like multiple=32 or batch_size=1 on Image/Video loaders.)
+        if (Array.isArray(originNode.widgets) && originNode.widgets.length > 0) {
+            const outName = String(originNode.outputs?.[link.origin_slot]?.name || "").toLowerCase();
+
+            const isNumericWidget = (w) => {
+                if (!w || w.value === undefined || w.value === null || w.value === "") return false;
+                if (typeof w.value === "boolean") return false;
+                const wType = String(w.type || "").toLowerCase();
+                if (wType === "combo" || wType === "toggle" || wType === "button") return false;
+                const n = Number(w.value);
+                return Number.isFinite(n) && n > 0;
+            };
+
+            const meaningfulWidgets = originNode.widgets.filter((w) => {
+                if (!w || w.hidden) return false;
+                const wn = String(w.name || "").toLowerCase();
+                if (wn === "control_after_generate") return false;
+                const wt = String(w.type || "").toLowerCase();
+                if (wt === "button" || wt === "converted-widget") return false;
+                return true;
+            });
+
+            const isPureNumericPrimitive =
+                meaningfulWidgets.length === 1 &&
+                isNumericWidget(meaningfulWidgets[0]) &&
+                (!Array.isArray(originNode.inputs) || originNode.inputs.every((i) => !i || i.link == null));
+
+            if (isPureNumericPrimitive) {
+                return Number(meaningfulWidgets[0].value);
+            }
+
+            // Accept a widget whose name matches the exact output slot name (e.g., width / height / duration)
+            if (outName && outName !== "int" && outName !== "float" && outName !== "number" && outName !== "value") {
+                const exact = originNode.widgets.find(
+                    (w) => String(w?.name || "").toLowerCase() === outName && isNumericWidget(w)
+                );
+                if (exact) {
+                    return Number(exact.value);
+                }
+            }
+
+            // Also match target semantic name (width/height) if origin node has an explicit width/height widget
+            // and has no image/video inputs (i.e. a pure size/resolution selector node)
+            const targetKeys =
+                inputName === "width_in"
+                    ? ["width"]
+                    : inputName === "height_in"
+                        ? ["height"]
+                        : inputName === "ctx_len_in"
+                            ? ["context_length", "ctx_len"]
+                            : inputName === "overlap_in"
+                                ? ["context_overlap", "overlap"]
+                                : [];
+            if (targetKeys.length > 0 && (!Array.isArray(originNode.inputs) || originNode.inputs.every((i) => !i || i.link == null))) {
+                const semMatch = originNode.widgets.find(
+                    (w) => targetKeys.includes(String(w?.name || "").toLowerCase()) && isNumericWidget(w)
+                );
+                if (semMatch) {
+                    return Number(semMatch.value);
+                }
+            }
+        }
+        return null;
+    }
+    return null;
+}
+
+// =========================================================================
+// Collapsible I/O Slots Controller (Nodes 2.0 Vue clean DOM collapse)
+// =========================================================================
+
+function isLiveGraphNode(node) {
+    if (!node || !node.graph) return false;
+    if (typeof node.graph.getNodeById === "function" && node.id != null) {
+        return node.graph.getNodeById(node.id) === node;
+    }
+    return Array.isArray(node.graph._nodes) ? node.graph._nodes.includes(node) : true;
+}
+
+function sanitizeNullMetadataProps(props) {
+    if (!props || typeof props !== "object") return;
+    for (const key of ["aux_id", "cnr_id", "ver"]) {
+        if (props[key] === null) {
+            delete props[key];
+        }
+    }
+}
+
+const _ioRegistry = new Map();
+let _sharedIoObserver = null;
+let _sharedIoTimer = null;
+
+function isVueNodesMode() {
+    if (typeof window !== "undefined" && window.LiteGraph && window.LiteGraph.vueNodesMode) return true;
+    if (typeof LiteGraph !== "undefined" && LiteGraph.vueNodesMode) return true;
+    return false;
+}
+
+function _findNodeCard(node, rootEl) {
+    if (rootEl && typeof rootEl.closest === "function") {
+        const viaRoot = rootEl.closest("[data-node-id], .lg-node, .comfy-node");
+        if (viaRoot) return viaRoot;
+    }
+    if (node?.id != null && typeof document !== "undefined") {
+        return document.querySelector(
+            `[data-node-id="${node.id}"], .lg-node[data-id="${node.id}"], .comfy-node[data-node-id="${node.id}"]`
+        );
+    }
+    return null;
+}
+
+function _restoreSlotEl(el) {
+    if (!el || !el.style) return;
+    el.style.maxHeight = "";
+    el.style.minHeight = "";
+    el.style.height = "";
+    el.style.overflow = "";
+    el.style.paddingTop = "";
+    el.style.paddingBottom = "";
+    el.style.marginTop = "";
+    el.style.marginBottom = "";
+    el.style.borderTopWidth = "";
+    el.style.borderBottomWidth = "";
+    el.style.opacity = "";
+    el.style.pointerEvents = "";
+    if (el.dataset) delete el.dataset.h3ccIoCollapsed;
+}
+
+function _collapseSlotEl(el) {
+    if (!el || !el.style) return;
+    el.style.maxHeight = "0px";
+    el.style.minHeight = "0px";
+    el.style.height = "0px";
+    el.style.overflow = "hidden";
+    el.style.paddingTop = "0px";
+    el.style.paddingBottom = "0px";
+    el.style.marginTop = "0px";
+    el.style.marginBottom = "0px";
+    el.style.borderTopWidth = "0px";
+    el.style.borderBottomWidth = "0px";
+    el.style.opacity = "0";
+    el.style.pointerEvents = "none";
+    if (el.dataset) el.dataset.h3ccIoCollapsed = "1";
+}
+
+function _isHeaderEl(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const cls = String(el.className || "").toLowerCase();
+    return cls.includes("header") || cls.includes("title");
+}
+
+function _applyDomCollapse(node, rootEl, collapsed) {
+    if (typeof document === "undefined" || !node || !isVueNodesMode()) return;
+    if (!isLiveGraphNode(node)) return;
+    if (rootEl && !rootEl.isConnected) return;
+    const card = _findNodeCard(node, rootEl);
+    if (!card) return;
+
+    if (!collapsed) {
+        const prev = card.querySelectorAll('[data-h3cc-io-collapsed="1"]');
+        for (const el of prev) _restoreSlotEl(el);
+        return;
+    }
+
+    const candidates = new Set();
+    const bySel = card.querySelectorAll('[data-slot-name], .lg-slot, .comfy-slot, .slot-row, [class*="slot"]');
+    for (const el of bySel) {
+        if (rootEl && (el === rootEl || rootEl.contains(el) || el.contains(rootEl))) continue;
+        const nameAttr = (el.getAttribute?.("data-slot-name") || el.dataset?.slotName || "").trim();
+        const txt = nameAttr || (el.textContent || "").trim();
+        if ((txt && SLOT_PATTERN.test(txt)) || (nameAttr && SLOT_PATTERN.test(nameAttr))) {
+            candidates.add(el);
+        }
+    }
+
+    if (candidates.size === 0) {
+        const leaves = card.querySelectorAll("div, span, li, label");
+        for (const el of leaves) {
+            if (rootEl && (el === rootEl || rootEl.contains(el) || el.contains(rootEl))) continue;
+            if (el.children.length > 2) continue;
+            const t = (el.textContent || "").trim();
+            if (t && SLOT_PATTERN.test(t)) {
+                const row = el.closest('[class*="slot"], [class*="row"]') || el.parentElement;
+                if (row && row !== card && (!rootEl || !row.contains(rootEl))) {
+                    candidates.add(row);
+                }
+            }
+        }
+    }
+
+    if (candidates.size === 0) return;
+
+    const containers = new Set();
+    for (const sc of candidates) {
+        let cur = sc;
+        while (cur.parentElement && cur.parentElement !== card) {
+            const parent = cur.parentElement;
+            if (rootEl && parent.contains(rootEl)) break;
+            if (_isHeaderEl(parent)) break;
+            let hasHeaderSibling = false;
+            for (const ch of parent.children) {
+                if (ch !== cur && _isHeaderEl(ch)) {
+                    hasHeaderSibling = true;
+                    break;
+                }
+            }
+            if (hasHeaderSibling) break;
+            cur = parent;
+        }
+        containers.add(cur);
+    }
+
+    for (const c of containers) _collapseSlotEl(c);
+}
+
+function _scheduleSharedIoSync(delayMs = 60) {
+    if (_ioRegistry.size === 0) return;
+    if (_sharedIoTimer) clearTimeout(_sharedIoTimer);
+    _sharedIoTimer = setTimeout(() => {
+        _sharedIoTimer = null;
+        for (const [n, cfg] of [..._ioRegistry.entries()]) {
+            if (!n || !isLiveGraphNode(n)) {
+                _ioRegistry.delete(n);
+                continue;
+            }
+            if (cfg.getCollapsed()) _applyDomCollapse(n, cfg.getRoot(), true);
+        }
+    }, delayMs);
+}
+
+function _ensureSharedIoObserver() {
+    if (_sharedIoObserver || typeof MutationObserver === "undefined" || typeof document === "undefined") return;
+    const target = document.body || document.documentElement;
+    if (!target) return;
+    _sharedIoObserver = new MutationObserver((mutations) => {
+        if (_ioRegistry.size === 0 || !isVueNodesMode()) return;
+        let anyCollapsed = false;
+        for (const cfg of _ioRegistry.values()) {
+            if (cfg.getCollapsed()) {
+                anyCollapsed = true;
+                break;
+            }
+        }
+        if (!anyCollapsed) return;
+        for (const m of mutations) {
+            if (!m.addedNodes || m.addedNodes.length === 0) continue;
+            for (const added of m.addedNodes) {
+                if (added && added.nodeType === 1) {
+                    _scheduleSharedIoSync(80);
+                    return;
+                }
+            }
+        }
+    });
+    _sharedIoObserver.observe(target, { childList: true, subtree: true });
+}
+
+function isSizePair(val) {
+    return val != null && typeof val.length === "number" && val.length >= 2;
+}
+
+function installCollapsibleIoSlots(node, { buttonEl, getRoot, getCollapsed, setCollapsed, onAfterChange }) {
+    const getOrigSlotLabel = (slot) => {
+        if (!slot) return "";
+        if (typeof slot.__h3ccOrigLabel === "string" && slot.__h3ccOrigLabel.trim() !== "") {
+            return slot.__h3ccOrigLabel;
+        }
+        const candidate =
+            typeof slot.label === "string" && slot.label.trim() !== ""
+                ? slot.label
+                : String(slot.name || "");
+        slot.__h3ccOrigLabel = candidate;
+        return candidate;
+    };
+
+    const syncCanvasPositions = () => {
+        if (!node) return;
+        const nodeW = isSizePair(node.size) && node.size[0] > 0 ? node.size[0] : DEFAULT_W;
+        const titleH =
+            typeof LiteGraph !== "undefined" && LiteGraph.NODE_TITLE_HEIGHT
+                ? LiteGraph.NODE_TITLE_HEIGHT
+                : 30;
+        const cy = -Math.round(titleH * 0.5);
+
+        if (Array.isArray(node.inputs)) {
+            for (const inp of node.inputs) {
+                if (!inp) continue;
+                getOrigSlotLabel(inp);
+                if (!isSizePair(inp.pos)) {
+                    inp.pos = [0, cy];
+                } else {
+                    inp.pos[0] = 0;
+                    inp.pos[1] = cy;
+                }
+                inp.label = " ";
+            }
+        }
+        if (Array.isArray(node.outputs)) {
+            for (const out of node.outputs) {
+                if (!out) continue;
+                getOrigSlotLabel(out);
+                if (!isSizePair(out.pos)) {
+                    out.pos = [nodeW, cy];
+                } else {
+                    out.pos[0] = nodeW;
+                    out.pos[1] = cy;
+                }
+                out.label = " ";
+            }
+        }
+        node.widgets_start_y = 6;
+    };
+
+    const clearCanvasSlotPositionsOnly = () => {
+        if (!node) return;
+        if (Array.isArray(node.inputs)) {
+            for (const inp of node.inputs) {
+                if (!inp) continue;
+                const orig = getOrigSlotLabel(inp);
+                if (inp.pos !== undefined) delete inp.pos;
+                if (inp.label !== orig) inp.label = orig;
+            }
+        }
+        if (Array.isArray(node.outputs)) {
+            for (const out of node.outputs) {
+                if (!out) continue;
+                const orig = getOrigSlotLabel(out);
+                if (out.pos !== undefined) delete out.pos;
+                if (out.label !== orig) out.label = orig;
+            }
+        }
+    };
+
+    const applyCanvasMode = (collapsed) => {
+        if (!node) return;
+        if (isVueNodesMode()) {
+            clearCanvasSlotPositionsOnly();
+            node.widgets_start_y = collapsed ? 6 : undefined;
+            return;
+        }
+        if (collapsed) {
+            syncCanvasPositions();
+        } else {
+            clearCanvasSlotPositionsOnly();
+            node.widgets_start_y = undefined;
+        }
+    };
+
+    const countConnections = () => {
+        let inCount = 0;
+        let outCount = 0;
+        if (Array.isArray(node?.inputs)) {
+            for (const inp of node.inputs) if (inp && inp.link != null) inCount++;
+        }
+        if (Array.isArray(node?.outputs)) {
+            for (const out of node.outputs) if (out && Array.isArray(out.links) && out.links.length > 0) outCount++;
+        }
+        return { inCount, outCount };
+    };
+
+    const updateButton = () => {
+        if (!buttonEl) return;
+        buttonEl.style.display = "inline-flex";
+        const collapsed = Boolean(getCollapsed());
+        const { inCount, outCount } = countConnections();
+        const arrow = collapsed ? "▸" : "▾";
+        const badge = inCount > 0 || outCount > 0 ? ` (${inCount}→${outCount})` : "";
+        buttonEl.textContent = `${arrow} I/O${badge}`;
+        buttonEl.classList.toggle("collapsed", collapsed);
+    };
+
+    const applyCollapse = (scheduleFollowup = true) => {
+        updateButton();
+        const collapsed = Boolean(getCollapsed());
+        applyCanvasMode(collapsed);
+        if (isVueNodesMode()) _applyDomCollapse(node, getRoot(), collapsed);
+        node.setDirtyCanvas?.(true, true);
+        app.graph?.setDirtyCanvas?.(true, true);
+        if (scheduleFollowup) {
+            requestAnimationFrame(() => {
+                updateButton();
+                const cur = Boolean(getCollapsed());
+                if (isVueNodesMode()) {
+                    clearCanvasSlotPositionsOnly();
+                    node.widgets_start_y = cur ? 6 : undefined;
+                    _applyDomCollapse(node, getRoot(), cur);
+                } else if (cur) {
+                    syncCanvasPositions();
+                }
+                app.graph?.setDirtyCanvas?.(true, true);
+            });
+            setTimeout(() => {
+                updateButton();
+                const cur = Boolean(getCollapsed());
+                if (isVueNodesMode()) {
+                    clearCanvasSlotPositionsOnly();
+                    node.widgets_start_y = cur ? 6 : undefined;
+                    _applyDomCollapse(node, getRoot(), cur);
+                } else if (cur) {
+                    syncCanvasPositions();
+                }
+                app.graph?.setDirtyCanvas?.(true, true);
+            }, 80);
+        }
+    };
+
+    if (buttonEl) {
+        let lastToggleTs = 0;
+        const triggerToggle = (e) => {
+            const now = performance.now();
+            if (now - lastToggleTs < 120) return;
+            lastToggleTs = now;
+            e.stopPropagation();
+            e.preventDefault();
+            const next = !Boolean(getCollapsed());
+            setCollapsed(next);
+            applyCollapse(true);
+            onAfterChange?.(next);
+        };
+        buttonEl.addEventListener("pointerdown", (e) => {
+            if (e.button !== 0) return;
+            triggerToggle(e);
+        });
+        buttonEl.addEventListener("mousedown", (e) => e.stopPropagation());
+        buttonEl.addEventListener("click", (e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            if (e.detail === 0) triggerToggle(e);
+        });
+    }
+
+    const prevOnDrawBackground = node.onDrawBackground;
+    node.onDrawBackground = function () {
+        if (!isVueNodesMode()) {
+            if (Boolean(getCollapsed())) {
+                syncCanvasPositions();
+            } else if (this.widgets_start_y !== undefined) {
+                clearCanvasSlotPositionsOnly();
+                this.widgets_start_y = undefined;
+            }
+        }
+        return prevOnDrawBackground ? prevOnDrawBackground.apply(this, arguments) : undefined;
+    };
+
+    const prevGetConnectionPos = node.getConnectionPos;
+    node.getConnectionPos = function (isInput, slotNumber, out) {
+        if (!isVueNodesMode() && Boolean(getCollapsed())) {
+            syncCanvasPositions();
+        }
+        return prevGetConnectionPos ? prevGetConnectionPos.apply(this, arguments) : out;
+    };
+
+    if (isLiveGraphNode(node)) {
+        _ioRegistry.set(node, { getRoot, getCollapsed: () => Boolean(getCollapsed()) });
+    }
+    _ensureSharedIoObserver();
+
+    return {
+        applyCollapse,
+        updateButton,
+        refreshCanvasIfCollapsed: () => {
+            if (!isVueNodesMode() && Boolean(getCollapsed())) {
+                syncCanvasPositions();
+            }
+        },
+        cleanup: () => _ioRegistry.delete(node),
+    };
+}
+
+// =========================================================================
+// Horizontal Drag-to-Scrub Helper
+// =========================================================================
+
+function attachHorizontalDragNumber(inputEl, { min, max, step, decimals = 0, pxPerStep = 7, onDragChange, onDragEnd }) {
+    let dragging = false;
+    let moved = false;
+    let startX = 0;
+    let startVal = 0;
+
+    inputEl.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0 || inputEl.disabled) return;
+        e.stopPropagation();
+        startX = e.clientX;
+        startVal = Number(inputEl.value) || 0;
+        dragging = true;
+        moved = false;
+        inputEl.setPointerCapture?.(e.pointerId);
+    });
+
+    inputEl.addEventListener("pointermove", (e) => {
+        if (!dragging) return;
+        const dx = e.clientX - startX;
+        if (!moved && Math.abs(dx) < 4) return;
+        moved = true;
+        e.preventDefault();
+        e.stopPropagation();
+        const baseStep = typeof step === "function" ? step() : step;
+        const mult = e.shiftKey ? 5 : 1;
+        const steps = Math.trunc(dx / pxPerStep);
+        let next = clampNum(startVal + steps * baseStep * mult, min, max, startVal);
+        next = decimals > 0 ? Number(next.toFixed(decimals)) : Math.round(next);
+        inputEl.value = decimals > 0 ? next.toFixed(decimals) : String(next);
+        onDragChange?.(next);
+    });
+
+    const finish = (e) => {
+        if (!dragging) return;
+        dragging = false;
+        try {
+            inputEl.releasePointerCapture?.(e.pointerId);
+        } catch (_) {}
+        if (moved) {
+            inputEl.blur();
+            onDragEnd?.();
+        }
+    };
+
+    inputEl.addEventListener("pointerup", finish);
+    inputEl.addEventListener("pointercancel", finish);
+}
+
+// =========================================================================
+// Vertical Resize Guide Handle Helper
+// =========================================================================
+
+function attachVerticalResizeHandle(handleEl, { onDelta, onEnd }) {
+    let active = false;
+    let lastY = 0;
+
+    handleEl.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        active = true;
+        lastY = e.clientY;
+        handleEl.classList.add("active");
+        handleEl.setPointerCapture?.(e.pointerId);
+    });
+
+    handleEl.addEventListener("pointermove", (e) => {
+        if (!active) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const scale = app.canvas?.ds?.scale || 1;
+        const dy = (e.clientY - lastY) / Math.max(0.25, scale);
+        lastY = e.clientY;
+        if (Math.abs(dy) >= 0.5) {
+            onDelta?.(dy);
+        }
+    });
+
+    const finish = (e) => {
+        if (!active) return;
+        active = false;
+        handleEl.classList.remove("active");
+        try {
+            handleEl.releasePointerCapture?.(e.pointerId);
+        } catch (_) {}
+        onEnd?.();
+    };
+
+    handleEl.addEventListener("pointerup", finish);
+    handleEl.addEventListener("pointercancel", finish);
+}
+
+// =========================================================================
+// Widget & State Utilities
+// =========================================================================
+
+function getWidget(node, name) {
+    return node.widgets?.find((w) => w.name === name) || null;
+}
+
+function hideRawWidget(node, name) {
+    const w = getWidget(node, name);
+    if (!w) return null;
+    w.hidden = true;
+    w.options = w.options || {};
+    w.options.hidden = true;
+    if (!isVueNodesMode()) {
+        w.type = "converted-widget";
+        w.computeSize = () => [0, -4];
+        w.draw = () => {};
+    } else {
+        w.computeLayoutSize = () => ({ minHeight: 0, maxHeight: 0, minWidth: 0, maxWidth: 0 });
+    }
+    if (w.element) w.element.style.display = "none";
+    return w;
+}
+
+function parseState(raw, fallbackProp) {
+    const base = {
+        global: "",
+        windows: [""],
+        globalPromptH: DEFAULT_CARD_TA_H,
+        windowHeights: [],
+        slotsCollapsed: false,
+        timelineH: DEFAULT_TL_H,
+        resolved: { duration: null, width: null, height: null, ctxLen: null, overlap: null },
+        seedMode: "randomize",
+        samplerCompact: false,
+        size: null,
+    };
+    for (const c of [raw, fallbackProp]) {
+        if (!c) continue;
+        try {
+            const obj = typeof c === "string" ? JSON.parse(c) : c;
+            if (obj && typeof obj === "object") {
+                base.global = typeof obj.global === "string" ? obj.global : "";
+                if (Array.isArray(obj.windows)) {
+                    base.windows = obj.windows.map((x) => (typeof x === "string" ? x : ""));
+                }
+                if (typeof obj.globalPromptH === "number") {
+                    base.globalPromptH = Math.round(clampNum(obj.globalPromptH, MIN_CARD_TA_H, MAX_CARD_TA_H, DEFAULT_CARD_TA_H));
+                }
+                if (Array.isArray(obj.windowHeights)) {
+                    base.windowHeights = obj.windowHeights.map((h) =>
+                        Math.round(clampNum(h, MIN_CARD_TA_H, MAX_CARD_TA_H, DEFAULT_CARD_TA_H))
+                    );
+                }
+                base.slotsCollapsed = Boolean(obj.slotsCollapsed);
+                if (typeof obj.timelineH === "number") {
+                    base.timelineH = clampNum(obj.timelineH, MIN_TL_H, MAX_TL_H, DEFAULT_TL_H);
+                }
+                if (obj.resolved && typeof obj.resolved === "object") {
+                    const r = obj.resolved;
+                    base.resolved = {
+                        duration: typeof r.duration === "number" && Number.isFinite(r.duration) ? r.duration : null,
+                        width: typeof r.width === "number" && Number.isFinite(r.width) ? r.width : null,
+                        height: typeof r.height === "number" && Number.isFinite(r.height) ? r.height : null,
+                        ctxLen: typeof r.ctxLen === "number" && Number.isFinite(r.ctxLen) ? r.ctxLen : null,
+                        overlap: typeof r.overlap === "number" && Number.isFinite(r.overlap) ? r.overlap : null,
+                    };
+                }
+                if (obj.seedMode === "fixed" || obj.seedMode === "randomize") {
+                    base.seedMode = obj.seedMode;
+                }
+                base.samplerCompact = Boolean(obj.samplerCompact);
+                if (Array.isArray(obj.size) && obj.size.length === 2) {
+                    base.size = [Number(obj.size[0]) || DEFAULT_W, Number(obj.size[1]) || DEFAULT_H];
+                }
+                return base;
+            }
+        } catch (_) {}
+    }
+    return base;
+}
+
+// =========================================================================
+// Styles
+// =========================================================================
+
+function injectStylesOnce() {
+    if (document.getElementById("h3cc-styles")) return;
+    const style = document.createElement("style");
+    style.id = "h3cc-styles";
+    style.textContent = `
+        .h3cc-root {
+            box-sizing: border-box;
+            width: 100%;
+            height: 100%;
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+            padding: 7px;
+            background: #161a22;
+            border: 1px solid #2b3344;
+            border-radius: 8px;
+            color: #dce4f2;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            font-size: 11px;
+            overflow: hidden;
+            user-select: none;
+        }
+        .h3cc-topbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+            padding: 4px 6px;
+            background: #1d2330;
+            border: 1px solid #2c3547;
+            border-radius: 6px;
+            flex-shrink: 0;
+        }
+        .h3cc-topbar-left {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            min-width: 0;
+            overflow: hidden;
+        }
+        .h3cc-io-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 3px;
+            padding: 2px 7px;
+            border-radius: 4px;
+            border: 1px solid #3c4a64;
+            background: #243247;
+            color: #d6e4f7;
+            font-size: 10px;
+            font-weight: 600;
+            cursor: pointer;
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+        .h3cc-io-btn:hover { background: #2e405b; color: #fff; }
+        .h3cc-io-btn.collapsed {
+            background: #1a2636;
+            border-color: #38bdf8;
+            color: #7dd3fc;
+        }
+        .h3cc-stats {
+            font-size: 10.5px;
+            color: #9fb0c9;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .h3cc-badge {
+            display: inline-flex;
+            align-items: center;
+            padding: 2px 8px;
+            border-radius: 999px;
+            font-weight: 600;
+            font-size: 10.5px;
+            background: rgba(56, 189, 248, 0.16);
+            color: #7dd3fc;
+            border: 1px solid rgba(56, 189, 248, 0.35);
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+        .h3cc-statusbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 3px 7px;
+            background: #141923;
+            border: 1px solid #263042;
+            border-radius: 6px;
+            flex-shrink: 0;
+        }
+        .h3cc-status-left {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            min-width: 0;
+            overflow: hidden;
+        }
+        .h3cc-status-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: #64748b;
+            flex-shrink: 0;
+            transition: background 0.15s, box-shadow 0.15s;
+        }
+        .h3cc-status-dot.running {
+            background: #38bdf8;
+            box-shadow: 0 0 6px rgba(56, 189, 248, 0.75);
+        }
+        .h3cc-status-dot.sampling {
+            background: #a78bfa;
+            box-shadow: 0 0 6px rgba(167, 139, 250, 0.75);
+        }
+        .h3cc-status-dot.done {
+            background: #34d399;
+            box-shadow: 0 0 5px rgba(52, 211, 153, 0.6);
+        }
+        .h3cc-status-dot.error {
+            background: #f87171;
+            box-shadow: 0 0 5px rgba(248, 113, 113, 0.6);
+        }
+        .h3cc-status-text {
+            font-size: 10.5px;
+            font-weight: 600;
+            color: #94a3b8;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .h3cc-status-right {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            flex-shrink: 0;
+        }
+        .h3cc-prog-track {
+            width: 88px;
+            height: 6px;
+            border-radius: 999px;
+            background: #0d1118;
+            border: 1px solid #263042;
+            overflow: hidden;
+        }
+        .h3cc-prog-fill {
+            width: 0%;
+            height: 100%;
+            border-radius: 999px;
+            background: linear-gradient(90deg, #38bdf8, #818cf8);
+            transition: width 0.12s ease;
+        }
+        .h3cc-prog-fill.done {
+            background: linear-gradient(90deg, #10b981, #34d399);
+        }
+        .h3cc-prog-fill.error {
+            background: #ef4444;
+        }
+        .h3cc-prog-pct {
+            min-width: 28px;
+            text-align: right;
+            font-size: 10px;
+            font-variant-numeric: tabular-nums;
+            color: #94a3b8;
+        }
+        .h3cc-params {
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+            padding: 6px;
+            background: #1a202c;
+            border: 1px solid #293244;
+            border-radius: 6px;
+            flex-shrink: 0;
+        }
+        .h3cc-param-row {
+            display: grid;
+            gap: 5px;
+            align-items: center;
+        }
+        .h3cc-param-row.row1 { grid-template-columns: 1.05fr 1fr 1fr 1fr 1fr; }
+        .h3cc-param-row.row2 { grid-template-columns: 0.95fr 1.15fr 1.05fr 0.72fr; }
+        /* Bridge-style Sampler & Upscale panel */
+        .h3cc-bridge-card {
+            background: #141922;
+            border: 1px solid #263145;
+            border-radius: 7px;
+            padding: 6px 8px;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            flex-shrink: 0;
+        }
+        .h3cc-bridge-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+        }
+        .h3cc-bridge-title {
+            font-size: 10.5px;
+            font-weight: 700;
+            letter-spacing: 0.06em;
+            color: #7dd3fc;
+            text-transform: uppercase;
+            white-space: nowrap;
+        }
+        .h3cc-bridge-summary {
+            flex: 1 1 auto;
+            min-width: 0;
+            font-size: 10px;
+            color: #94a3b8;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            display: none;
+        }
+        .h3cc-bridge-card.is-compact .h3cc-bridge-summary { display: block; }
+        .h3cc-bridge-card.is-compact .h3cc-bridge-body { display: none; }
+        .h3cc-bridge-compact-btn {
+            background: #1c2433;
+            color: #cbd5e1;
+            border: 1px solid #334155;
+            border-radius: 5px;
+            padding: 2px 9px;
+            font-size: 10px;
+            font-weight: 600;
+            cursor: pointer;
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+        .h3cc-bridge-compact-btn:hover { background: #263349; color: #ffffff; border-color: #475569; }
+        .h3cc-bridge-body {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            column-gap: 12px;
+            row-gap: 5px;
+        }
+        .h3cc-b-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            min-width: 0;
+            min-height: 24px;
+            transition: opacity 0.12s;
+        }
+        .h3cc-b-row.dimmed { opacity: 0.42; }
+        .h3cc-b-row.disabled { opacity: 0.36; pointer-events: none; }
+        .h3cc-b-lbl {
+            font-size: 10.5px;
+            color: #94a3b8;
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+        .h3cc-b-num-box {
+            display: flex;
+            align-items: stretch;
+            width: 112px;
+            height: 23px;
+            background: #0d1118;
+            border: 1px solid #253042;
+            border-radius: 5px;
+            overflow: hidden;
+            box-sizing: border-box;
+            flex-shrink: 0;
+        }
+        .h3cc-b-num-box:focus-within { border-color: #38bdf8; }
+        .h3cc-b-num {
+            box-sizing: border-box;
+            flex: 1 1 auto;
+            min-width: 0;
+            width: 100%;
+            height: 100%;
+            background: transparent;
+            color: #f1f5f9;
+            border: none;
+            padding: 0 6px;
+            font-family: inherit;
+            font-size: 11px;
+            font-weight: 500;
+            text-align: right;
+            font-variant-numeric: tabular-nums;
+            outline: none;
+            cursor: ew-resize;
+        }
+        .h3cc-b-num:focus { cursor: text; }
+        .h3cc-b-spin-col {
+            display: flex;
+            flex-direction: column;
+            width: 15px;
+            flex-shrink: 0;
+            border-left: 1px solid #222d40;
+            background: #141c29;
+        }
+        .h3cc-b-spin-btn {
+            flex: 1 1 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 0;
+            margin: 0;
+            border: none;
+            background: transparent;
+            color: #8ea3c2;
+            font-size: 7px;
+            line-height: 1;
+            cursor: pointer;
+            user-select: none;
+        }
+        .h3cc-b-spin-btn + .h3cc-b-spin-btn { border-top: 1px solid #222d40; }
+        .h3cc-b-spin-btn:hover { background: #233046; color: #e2f1ff; }
+        .h3cc-b-spin-btn:active { background: #38bdf8; color: #0b1120; }
+        .h3cc-b-sel {
+            box-sizing: border-box;
+            width: 122px;
+            height: 23px;
+            background: #0d1118;
+            color: #f1f5f9;
+            border: 1px solid #253042;
+            border-radius: 5px;
+            padding: 0 6px;
+            font-family: inherit;
+            font-size: 11px;
+            outline: none;
+        }
+        .h3cc-b-sel:focus { border-color: #38bdf8; }
+        .h3cc-b-chk {
+            width: 15px;
+            height: 15px;
+            margin: 0;
+            accent-color: #3b82f6;
+            cursor: pointer;
+            flex-shrink: 0;
+        }
+        .h3cc-b-seed-wrap {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            justify-content: flex-end;
+            min-width: 0;
+        }
+        .h3cc-b-seed-inp {
+            box-sizing: border-box;
+            width: 94px;
+            height: 23px;
+            background: #0d1118;
+            color: #f1f5f9;
+            border: 1px solid #253042;
+            border-radius: 5px;
+            padding: 0 7px;
+            font-family: inherit;
+            font-size: 11px;
+            font-weight: 500;
+            text-align: right;
+            font-variant-numeric: tabular-nums;
+            outline: none;
+        }
+        .h3cc-b-seed-inp:focus { border-color: #38bdf8; }
+        .h3cc-b-seed-btn {
+            box-sizing: border-box;
+            width: 24px;
+            height: 23px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            padding: 0;
+            background: #141c29;
+            color: #64748b;
+            border: 1px solid #2a364a;
+            border-radius: 5px;
+            cursor: pointer;
+            flex-shrink: 0;
+        }
+        .h3cc-b-seed-btn:hover { background: #1e2a3d; color: #cbd5e1; }
+        .h3cc-b-seed-btn.rand {
+            background: #162436;
+            border-color: #38bdf8;
+            color: #7dd3fc;
+        }
+        .h3cc-b-div {
+            grid-column: 1 / -1;
+            height: 1px;
+            background: #1f293b;
+            margin: 1px 0;
+        }
+        .h3cc-toggle-btn {
+            box-sizing: border-box;
+            width: 100%;
+            height: 24px;
+            background: #11151d;
+            color: #94a3b8;
+            border: 1px solid #2e384b;
+            border-radius: 4px;
+            padding: 0 5px;
+            font-family: inherit;
+            font-size: 10.5px;
+            font-weight: 600;
+            cursor: pointer;
+            text-align: center;
+        }
+        .h3cc-toggle-btn.on {
+            background: rgba(56, 189, 248, 0.16);
+            border-color: rgba(56, 189, 248, 0.55);
+            color: #7dd3fc;
+        }
+        .h3cc-tl-ov {
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            pointer-events: none;
+            background: repeating-linear-gradient(
+                -45deg,
+                rgba(251, 191, 36, 0.28),
+                rgba(251, 191, 36, 0.28) 3px,
+                rgba(251, 191, 36, 0.06) 3px,
+                rgba(251, 191, 36, 0.06) 6px
+            );
+        }
+        .h3cc-tl-label {
+            position: relative;
+            z-index: 1;
+        }
+        .h3cc-field {
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+            min-width: 0;
+        }
+        .h3cc-field label {
+            font-size: 9.5px;
+            font-weight: 600;
+            color: #8899b4;
+            letter-spacing: 0.02em;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 3px;
+        }
+        .h3cc-ext-dot {
+            display: none;
+            font-size: 8.5px;
+            padding: 0 4px;
+            border-radius: 3px;
+            background: rgba(34, 197, 94, 0.2);
+            color: #86efac;
+            border: 1px solid rgba(34, 197, 94, 0.4);
+        }
+        .h3cc-field.linked .h3cc-ext-dot { display: inline-block; }
+        .h3cc-num-box {
+            display: flex;
+            align-items: stretch;
+            width: 100%;
+            height: 24px;
+            background: #11151d;
+            border: 1px solid #2e384b;
+            border-radius: 4px;
+            overflow: hidden;
+            box-sizing: border-box;
+        }
+        .h3cc-num-box:focus-within {
+            border-color: #38bdf8;
+        }
+        .h3cc-field.linked .h3cc-num-box {
+            border-color: rgba(34, 197, 94, 0.55);
+            background: #121d1b;
+        }
+        .h3cc-field.linked .h3cc-input {
+            background: transparent;
+            color: #bbf7d0;
+        }
+        .h3cc-input {
+            box-sizing: border-box;
+            flex: 1 1 auto;
+            min-width: 0;
+            width: 100%;
+            height: 100%;
+            background: transparent;
+            color: #e6edf7;
+            border: none;
+            padding: 0 3px;
+            font-family: inherit;
+            font-size: 11px;
+            outline: none;
+            cursor: ew-resize;
+            text-align: center;
+            font-variant-numeric: tabular-nums;
+        }
+        .h3cc-input:focus { cursor: text; }
+        .h3cc-spin-col {
+            display: flex;
+            flex-direction: column;
+            width: 16px;
+            flex-shrink: 0;
+            border-left: 1px solid #263042;
+            background: #181f2c;
+        }
+        .h3cc-spin-btn {
+            flex: 1 1 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 0;
+            margin: 0;
+            border: none;
+            background: transparent;
+            color: #93a6c2;
+            font-size: 7.5px;
+            line-height: 1;
+            cursor: pointer;
+            user-select: none;
+        }
+        .h3cc-spin-btn + .h3cc-spin-btn {
+            border-top: 1px solid #263042;
+        }
+        .h3cc-spin-btn:hover {
+            background: #27344a;
+            color: #e2f1ff;
+        }
+        .h3cc-spin-btn:active {
+            background: #38bdf8;
+            color: #0b1120;
+        }
+        .h3cc-select {
+            box-sizing: border-box;
+            width: 100%;
+            height: 24px;
+            background: #11151d;
+            color: #e6edf7;
+            border: 1px solid #2e384b;
+            border-radius: 4px;
+            padding: 0 5px;
+            font-family: inherit;
+            font-size: 11px;
+            outline: none;
+        }
+        .h3cc-select:focus { border-color: #38bdf8; }
+        .h3cc-timeline {
+            background: #10141c;
+            border: 1px solid #262e3d;
+            border-radius: 6px;
+            padding: 5px 5px 3px 5px;
+            display: flex;
+            flex-direction: column;
+            gap: 2.5px;
+            flex-shrink: 0;
+            overflow-y: auto;
+        }
+        .h3cc-tl-row {
+            position: relative;
+            height: 11px;
+            background: rgba(255, 255, 255, 0.03);
+            border-radius: 3px;
+            overflow: hidden;
+            flex-shrink: 0;
+        }
+        .h3cc-tl-bar {
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            border-radius: 3px;
+            background: linear-gradient(90deg, rgba(56, 189, 248, 0.78), rgba(99, 102, 241, 0.78));
+            border: 1px solid rgba(125, 211, 252, 0.55);
+            cursor: pointer;
+            font-size: 9px;
+            line-height: 9px;
+            color: #f8fafc;
+            padding: 0 4px;
+            box-sizing: border-box;
+            overflow: hidden;
+            white-space: nowrap;
+            text-overflow: ellipsis;
+        }
+        .h3cc-tl-bar:hover { filter: brightness(1.2); }
+        .h3cc-tl-bar.active-win {
+            background: linear-gradient(90deg, rgba(250, 204, 21, 0.92), rgba(249, 115, 22, 0.92));
+            border-color: #fef08a;
+            color: #0b1120;
+            font-weight: 700;
+            box-shadow: 0 0 8px rgba(250, 204, 21, 0.45);
+        }
+        .h3cc-fitbar {
+            display: none;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 4px;
+            padding: 4px 6px;
+            background: rgba(245, 158, 11, 0.09);
+            border: 1px solid rgba(245, 158, 11, 0.32);
+            border-radius: 6px;
+            flex-shrink: 0;
+        }
+        .h3cc-fitbar.visible { display: flex; }
+        .h3cc-fit-label {
+            font-size: 10px;
+            color: #fcd34d;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+        .h3cc-fit-chips {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 4px;
+        }
+        .h3cc-fit-chip {
+            background: #233044;
+            color: #bae6fd;
+            border: 1px solid rgba(56, 189, 248, 0.45);
+            border-radius: 999px;
+            padding: 1px 8px;
+            font-size: 10px;
+            font-weight: 600;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+        .h3cc-fit-chip:hover {
+            background: #2f4360;
+            color: #ffffff;
+            border-color: #7dd3fc;
+        }
+
+        /* Timeline Bottom Resize Handle */
+        .h3cc-tl-resize-handle {
+            height: 7px;
+            margin-top: -2px;
+            flex-shrink: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: ns-resize;
+            border-radius: 4px;
+            background: transparent;
+            transition: background 0.12s;
+        }
+        .h3cc-tl-resize-handle:hover, .h3cc-tl-resize-handle.active { background: rgba(56, 189, 248, 0.14); }
+
+        /* Prompt Scroll Container */
+        .h3cc-prompt-frame {
+            display: flex;
+            flex-direction: column;
+            flex: 1 1 auto;
+            min-height: 110px;
+            border: 1px solid #293346;
+            border-radius: 6px;
+            background: #131720;
+            overflow: hidden;
+        }
+
+        /* Per-Prompt Vertical Resize Guide Handle */
+        .h3cc-card-resize-handle {
+            height: 9px;
+            margin: 1px -1px -2px -1px;
+            flex-shrink: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: ns-resize;
+            border-radius: 3px;
+            background: rgba(255, 255, 255, 0.02);
+            transition: background 0.12s;
+        }
+        .h3cc-card-resize-handle:hover, .h3cc-card-resize-handle.active {
+            background: rgba(56, 189, 248, 0.16);
+        }
+        .h3cc-resize-grip {
+            width: 36px;
+            height: 3px;
+            border-radius: 999px;
+            background: #465773;
+            pointer-events: none;
+            transition: background 0.12s, width 0.12s;
+        }
+        .h3cc-tl-resize-handle:hover .h3cc-resize-grip,
+        .h3cc-tl-resize-handle.active .h3cc-resize-grip,
+        .h3cc-card-resize-handle:hover .h3cc-resize-grip,
+        .h3cc-card-resize-handle.active .h3cc-resize-grip {
+            background: #7dd3fc;
+            width: 48px;
+        }
+        .h3cc-scroll {
+            flex: 1 1 auto;
+            min-height: 0;
+            overflow-y: auto;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            padding: 6px;
+        }
+        .h3cc-card {
+            background: #1d222e;
+            border: 1px solid #2e3748;
+            border-radius: 6px;
+            padding: 5px 6px;
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+            flex-shrink: 0;
+        }
+        .h3cc-card.global {
+            border-color: #3a5b7c;
+            background: #1a2433;
+        }
+        .h3cc-card.ext-linked {
+            border-color: rgba(34, 197, 94, 0.55);
+        }
+        .h3cc-card-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+        }
+        .h3cc-card-title {
+            font-weight: 600;
+            font-size: 11px;
+            color: #e2e8f0;
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            min-width: 0;
+        }
+        .h3cc-time-tag {
+            font-weight: 400;
+            font-size: 10px;
+            color: #93c5fd;
+            background: rgba(59, 130, 246, 0.14);
+            padding: 1px 5px;
+            border-radius: 4px;
+            white-space: nowrap;
+        }
+        .h3cc-link-tag {
+            font-weight: 600;
+            font-size: 9px;
+            color: #86efac;
+            background: rgba(34, 197, 94, 0.18);
+            border: 1px solid rgba(34, 197, 94, 0.4);
+            padding: 0 5px;
+            border-radius: 4px;
+            white-space: nowrap;
+        }
+        .h3cc-mini-btn {
+            background: #273041;
+            color: #cbd5e1;
+            border: 1px solid #3a465c;
+            border-radius: 4px;
+            padding: 1px 6px;
+            font-size: 10px;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+        .h3cc-mini-btn:hover { background: #334155; color: #ffffff; }
+        .h3cc-textarea {
+            box-sizing: border-box;
+            width: 100%;
+            min-height: ${MIN_CARD_TA_H}px;
+            max-height: ${MAX_CARD_TA_H}px;
+            resize: none;
+            background: #11151d;
+            color: #e6edf7;
+            border: 1px solid #2c3648;
+            border-radius: 4px;
+            padding: 5px 6px;
+            font-family: inherit;
+            font-size: 11.5px;
+            line-height: 1.38;
+            outline: none;
+            user-select: text;
+        }
+        .h3cc-textarea:focus { border-color: #38bdf8; }
+        .h3cc-textarea.ext-disabled {
+            opacity: 0.55;
+            background: #101917;
+            border-style: dashed;
+        }
+        .h3cc-footer {
+            font-size: 9.5px;
+            color: #798aa4;
+            display: flex;
+            justify-content: space-between;
+            gap: 6px;
+            flex-shrink: 0;
+        }
+    `;
+    document.head.appendChild(style);
+}
+
+// =========================================================================
+// Main UI Setup
+// =========================================================================
+
+function setupContextConditioningUI(node) {
+    if (node._h3ccInitialized) return;
+    node._h3ccInitialized = true;
+    injectStylesOnce();
+
+    const hideAllNativeWidgets = () => {
+        for (const name of COMPACT_WIDGET_NAMES) hideRawWidget(node, name);
+    };
+
+    const wDur = getWidget(node, "duration_sec");
+    const wWidth = getWidget(node, "width");
+    const wHeight = getWidget(node, "height");
+    const wCtxLen = getWidget(node, "context_length");
+    const wCtxOv = getWidget(node, "context_overlap");
+    const wRefSize = getWidget(node, "ref_image_size");
+    const wJoinMode = getWidget(node, "prompt_join_mode");
+    const wFuse = getWidget(node, "fuse_method");
+    const wFreenoise = getWidget(node, "freenoise");
+    const wState = getWidget(node, "prompts_state");
+
+    hideAllNativeWidgets();
+    node.properties = node.properties || {};
+
+    let state = parseState(wState?.value, node.properties[PROP_KEY]);
+
+    const saveState = () => {
+        sanitizeNullMetadataProps(node.properties);
+        const serialized = JSON.stringify({
+            global: state.global,
+            windows: state.windows,
+            globalPromptH: Math.round(state.globalPromptH),
+            windowHeights: state.windowHeights.map((h) => Math.round(h)),
+            slotsCollapsed: Boolean(state.slotsCollapsed),
+            timelineH: Math.round(state.timelineH),
+            resolved: state.resolved,
+            seedMode: state.seedMode || "randomize",
+            samplerCompact: Boolean(state.samplerCompact),
+            size: state.size,
+        });
+        if (wState) wState.value = serialized;
+        node.properties[PROP_KEY] = serialized;
+    };
+
+    const commitWidget = (w, val) => {
+        if (!w) return;
+        w.value = val;
+        if (typeof w.callback === "function") w.callback(val);
+        node.setDirtyCanvas?.(true, true);
+    };
+
+    const root = document.createElement("div");
+    root.className = "h3cc-root";
+
+    // --- Top Bar ---
+    const topBar = document.createElement("div");
+    topBar.className = "h3cc-topbar";
+
+    const topLeft = document.createElement("div");
+    topLeft.className = "h3cc-topbar-left";
+
+    const ioBtn = document.createElement("button");
+    ioBtn.type = "button";
+    ioBtn.className = "h3cc-io-btn";
+    ioBtn.title = "Collapse / expand I/O slots (Nodes 1.0 & 2.0)";
+    ioBtn.textContent = "▾ I/O";
+
+    const statsEl = document.createElement("div");
+    statsEl.className = "h3cc-stats";
+
+    topLeft.append(ioBtn, statsEl);
+
+    const badgeEl = document.createElement("span");
+    badgeEl.className = "h3cc-badge";
+
+    topBar.append(topLeft, badgeEl);
+
+    // --- Status & Progress Bar ---
+    const statusBar = document.createElement("div");
+    statusBar.className = "h3cc-statusbar";
+
+    const statusLeft = document.createElement("div");
+    statusLeft.className = "h3cc-status-left";
+    const statusDot = document.createElement("span");
+    statusDot.className = "h3cc-status-dot";
+    const statusTextEl = document.createElement("span");
+    statusTextEl.className = "h3cc-status-text";
+    statusTextEl.textContent = "Idle";
+    statusLeft.append(statusDot, statusTextEl);
+
+    const statusRight = document.createElement("div");
+    statusRight.className = "h3cc-status-right";
+    const progTrack = document.createElement("div");
+    progTrack.className = "h3cc-prog-track";
+    const progFill = document.createElement("div");
+    progFill.className = "h3cc-prog-fill";
+    progTrack.appendChild(progFill);
+    const progPctEl = document.createElement("span");
+    progPctEl.className = "h3cc-prog-pct";
+    progPctEl.textContent = "0%";
+    statusRight.append(progTrack, progPctEl);
+
+    statusBar.append(statusLeft, statusRight);
+
+    // --- Smart 2-Row Parameter Grid ---
+    const paramsBox = document.createElement("div");
+    paramsBox.className = "h3cc-params";
+
+    const makeField = (labelText, controlEl, titleText = "", extLabel = "") => {
+        const wrap = document.createElement("div");
+        wrap.className = "h3cc-field";
+        if (titleText) wrap.title = titleText;
+        const lbl = document.createElement("label");
+        const txtSpan = document.createElement("span");
+        txtSpan.textContent = labelText;
+        lbl.appendChild(txtSpan);
+        if (extLabel) {
+            const dot = document.createElement("span");
+            dot.className = "h3cc-ext-dot";
+            dot.textContent = extLabel;
+            lbl.appendChild(dot);
+        }
+        wrap.append(lbl, controlEl);
+        return wrap;
+    };
+
+    const makeStepperNumInput = (val, titleText, onStep) => {
+        const box = document.createElement("div");
+        box.className = "h3cc-num-box";
+
+        const inp = document.createElement("input");
+        inp.type = "text";
+        inp.inputMode = "decimal";
+        inp.className = "h3cc-input";
+        inp.value = String(val);
+        if (titleText) inp.title = titleText;
+
+        const spinCol = document.createElement("div");
+        spinCol.className = "h3cc-spin-col";
+
+        const btnUp = document.createElement("button");
+        btnUp.type = "button";
+        btnUp.className = "h3cc-spin-btn";
+        btnUp.textContent = "△";
+        btnUp.title = "Increase (Shift: x5)";
+
+        const btnDown = document.createElement("button");
+        btnDown.type = "button";
+        btnDown.className = "h3cc-spin-btn";
+        btnDown.textContent = "▽";
+        btnDown.title = "Decrease (Shift: x5)";
+
+        for (const btn of [btnUp, btnDown]) {
+            btn.addEventListener("pointerdown", (e) => e.stopPropagation());
+            btn.addEventListener("mousedown", (e) => e.stopPropagation());
+        }
+        btnUp.addEventListener("click", (e) => {
+            e.stopPropagation();
+            onStep?.(e.shiftKey ? 5 : 1);
+        });
+        btnDown.addEventListener("click", (e) => {
+            e.stopPropagation();
+            onStep?.(e.shiftKey ? -5 : -1);
+        });
+
+        spinCol.append(btnUp, btnDown);
+        box.append(inp, spinCol);
+        return { box, inp };
+    };
+
+    const durCtl = makeStepperNumInput(
+        wDur?.value ?? 20.0,
+        "Duration (sec @24fps). Drag horizontally or use △▽. Auto-updated when duration_in is connected.",
+        (dir) => {
+            const cur = Number(wDur?.value ?? inpDur.value ?? 20.0);
+            const next = Number(clampNum(cur + dir * 0.5, 0.2, 150.0, 20.0).toFixed(1));
+            inpDur.value = next.toFixed(1);
+            commitWidget(wDur, next);
+            rebuildWindows(false);
+        }
+    );
+    const wCtl = makeStepperNumInput(
+        wWidth?.value ?? 1344,
+        "Width (multiple of 32). Drag horizontally or use △▽. Overridden when width_in is connected.",
+        (dir) => {
+            const cur = snapMultiple(wWidth?.value ?? inpW.value ?? 1344, 32, 32, 4096);
+            const next = snapMultiple(cur + dir * 32, 32, 32, 4096);
+            inpW.value = String(next);
+            commitWidget(wWidth, next);
+        }
+    );
+    const hCtl = makeStepperNumInput(
+        wHeight?.value ?? 768,
+        "Height (multiple of 32). Drag horizontally or use △▽. Overridden when height_in is connected.",
+        (dir) => {
+            const cur = snapMultiple(wHeight?.value ?? inpH.value ?? 768, 32, 32, 4096);
+            const next = snapMultiple(cur + dir * 32, 32, 32, 4096);
+            inpH.value = String(next);
+            commitWidget(wHeight, next);
+        }
+    );
+    const lenCtl = makeStepperNumInput(
+        wCtxLen?.value ?? 124,
+        "H3 context_length (17k + 5 frames). Drag horizontally or use △▽.",
+        (dir) => {
+            const cur = snapToH3Grid(wCtxLen?.value ?? inpLen.value ?? 124, 22);
+            const next = clampNum(snapToH3Grid(cur + dir * 17, 22), 22, 1025, 124);
+            inpLen.value = String(next);
+            commitWidget(wCtxLen, next);
+            const maxOv = Math.max(5, next - 17);
+            const curOv = snapToH3Grid(wCtxOv?.value ?? 39, 5);
+            if (curOv > maxOv) {
+                inpOv.value = String(maxOv);
+                commitWidget(wCtxOv, maxOv);
+            }
+            rebuildWindows(false);
+        }
+    );
+    const ovCtl = makeStepperNumInput(
+        wCtxOv?.value ?? 39,
+        "H3 context_overlap (17k + 5 frames). Drag horizontally or use △▽.",
+        (dir) => {
+            const curLen = snapToH3Grid(wCtxLen?.value ?? 124, 22);
+            const maxOv = Math.max(5, curLen - 17);
+            const cur = snapToH3Grid(wCtxOv?.value ?? inpOv.value ?? 39, 5);
+            const next = Math.min(maxOv, snapToH3Grid(cur + dir * 17, 5));
+            inpOv.value = String(next);
+            commitWidget(wCtxOv, next);
+            rebuildWindows(false);
+        }
+    );
+
+    const inpDur = durCtl.inp;
+    const inpW = wCtl.inp;
+    const inpH = hCtl.inp;
+    const inpLen = lenCtl.inp;
+    const inpOv = ovCtl.inp;
+
+    const fldDur = makeField("Dur (s)", durCtl.box, "Target duration (seconds). Overridden by duration_in.", "IN");
+    const fldW = makeField("Width", wCtl.box, "Video width (multiple of 32). Overridden by width_in.", "IN");
+    const fldH = makeField("Height", hCtl.box, "Video height (multiple of 32). Overridden by height_in.", "IN");
+    const fldLen = makeField("Ctx Len", lenCtl.box, "Window length in frames (17k+5). Overridden by ctx_len_in.", "IN");
+    const fldOv = makeField("Overlap", ovCtl.box, "Window overlap in frames (17k+5). Overridden by overlap_in.", "IN");
+
+    const row1 = document.createElement("div");
+    row1.className = "h3cc-param-row row1";
+    row1.append(fldDur, fldW, fldH, fldLen, fldOv);
+
+    const selRefSize = document.createElement("select");
+    selRefSize.className = "h3cc-select";
+    for (const [val, label] of [["match", "match (area)"], ["max", "max (2048px)"]]) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = label;
+        selRefSize.appendChild(opt);
+    }
+
+    const selJoinMode = document.createElement("select");
+    selJoinMode.className = "h3cc-select";
+    for (const [val, label] of [
+        ["global_then_window", "Global → Window"],
+        ["window_then_global", "Window → Global"],
+    ]) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = label;
+        selJoinMode.appendChild(opt);
+    }
+
+    const selFuse = document.createElement("select");
+    selFuse.className = "h3cc-select";
+    const fuseOpts =
+        Array.isArray(wFuse?.options?.values) && wFuse.options.values.length > 0
+            ? wFuse.options.values
+            : ["pyramid", "overlap-linear", "flat", "relative", "chained-ccw"];
+    for (const val of fuseOpts) {
+        const opt = document.createElement("option");
+        opt.value = String(val);
+        opt.textContent = String(val);
+        selFuse.appendChild(opt);
+    }
+
+    const btnFreenoise = document.createElement("button");
+    btnFreenoise.type = "button";
+    btnFreenoise.className = "h3cc-toggle-btn";
+    btnFreenoise.title = "Toggle FreeNoise (OFF can improve Japanese dialogue stability)";
+    const updateFreenoiseBtn = (isOn) => {
+        btnFreenoise.classList.toggle("on", Boolean(isOn));
+        btnFreenoise.textContent = isOn ? "ON" : "OFF";
+    };
+    updateFreenoiseBtn(wFreenoise?.value ?? true);
+    btnFreenoise.addEventListener("pointerdown", (e) => e.stopPropagation());
+    btnFreenoise.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const next = !(wFreenoise?.value ?? true);
+        commitWidget(wFreenoise, next);
+        updateFreenoiseBtn(next);
+    });
+
+    const row2 = document.createElement("div");
+    row2.className = "h3cc-param-row row2";
+    row2.append(
+        makeField("Ref Size", selRefSize, "Ref2VA reference image scaling"),
+        makeField("Prompt Join", selJoinMode, "How Global and Window prompts are combined"),
+        makeField("Fuse", selFuse, "Context window overlap blending method"),
+        makeField("FreeNoise", btnFreenoise, "FreeNoise shuffling (try OFF if audio/dialogue distorts)")
+    );
+
+    paramsBox.append(row1, row2);
+
+    const isAIO = (node.comfyClass || node.type) === AIO_NODE;
+    let syncAioControls = null;
+    let rollAioSeedIfRandom = null;
+    let bridgeCardEl = null;
+
+    if (isAIO) {
+        const wSampler = getWidget(node, "sampler_name");
+        const wSched = getWidget(node, "scheduler");
+        const wSteps = getWidget(node, "steps");
+        const wSeed = getWidget(node, "noise_seed");
+        const wAnchorV = getWidget(node, "anchor_strength");
+        const wAnchorA = getWidget(node, "audio_anchor_strength");
+        const wAudFade = getWidget(node, "audio_crossfade");
+        const wSeedOff = getWidget(node, "seed_offset_per_window");
+        const wEnUp = getWidget(node, "enable_latent_upscale");
+        const wUpScale = getWidget(node, "upscale_scale");
+        const wUpSteps = getWidget(node, "upscale_steps");
+        const wUpDenoise = getWidget(node, "upscale_denoise");
+        const wTiledDec = getWidget(node, "enable_tiled_decode");
+        const wEnDef = getWidget(node, "enable_deflicker");
+        const wDefStr = getWidget(node, "deflicker_strength");
+        const wDefDir = getWidget(node, "deflicker_direction");
+        const wAudioMode = getWidget(node, "audio_mode");
+        const wAudioStr = getWidget(node, "audio_driven_strength");
+
+        // Bridge-style 9-10 digit 32-bit seed (e.g. 231801027)
+        const randomSeedValue = () => Math.floor(100000000 + Math.random() * 2047483647);
+        if (wSeed && (!Number(wSeed.value) || Number(wSeed.value) === 0 || Number(wSeed.value) > 2147483647)) {
+            commitWidget(wSeed, randomSeedValue());
+        }
+
+        const makeBridgeRow = (labelText, controlEl, titleText = "") => {
+            const row = document.createElement("div");
+            row.className = "h3cc-b-row";
+            if (titleText) row.title = titleText;
+            const lbl = document.createElement("span");
+            lbl.className = "h3cc-b-lbl";
+            lbl.textContent = labelText;
+            row.append(lbl, controlEl);
+            return row;
+        };
+
+        const makeBridgeSelect = (w, fallbackList) => {
+            const sel = document.createElement("select");
+            sel.className = "h3cc-b-sel";
+            const opts = Array.isArray(w?.options?.values) && w.options.values.length > 0 ? w.options.values : fallbackList;
+            for (const v of opts) {
+                const o = document.createElement("option");
+                o.value = String(v);
+                o.textContent = String(v);
+                sel.appendChild(o);
+            }
+            if (w?.value != null) sel.value = String(w.value);
+            sel.addEventListener("change", () => {
+                commitWidget(w, sel.value);
+                syncAioControls?.();
+            });
+            return sel;
+        };
+
+        const makeBridgeNumber = (w, { min, max, step, decimals = 0, fallback = 0 }) => {
+            const box = document.createElement("div");
+            box.className = "h3cc-b-num-box";
+
+            const inp = document.createElement("input");
+            inp.type = "text";
+            inp.inputMode = "decimal";
+            inp.className = "h3cc-b-num";
+            const fmt = (v) => (decimals > 0 ? Number(v).toFixed(decimals) : String(Math.round(v)));
+            inp.value = fmt(clampNum(w?.value ?? fallback, min, max, fallback));
+
+            const commitVal = (raw) => {
+                let v = clampNum(raw, min, max, fallback);
+                v = decimals > 0 ? Number(v.toFixed(decimals)) : Math.round(v);
+                inp.value = fmt(v);
+                commitWidget(w, v);
+                syncAioControls?.();
+            };
+            const commit = () => commitVal(inp.value);
+
+            const spinCol = document.createElement("div");
+            spinCol.className = "h3cc-b-spin-col";
+
+            const btnUp = document.createElement("button");
+            btnUp.type = "button";
+            btnUp.className = "h3cc-b-spin-btn";
+            btnUp.textContent = "△";
+            btnUp.title = "Increase (Shift: x5)";
+
+            const btnDown = document.createElement("button");
+            btnDown.type = "button";
+            btnDown.className = "h3cc-b-spin-btn";
+            btnDown.textContent = "▽";
+            btnDown.title = "Decrease (Shift: x5)";
+
+            for (const btn of [btnUp, btnDown]) {
+                btn.addEventListener("pointerdown", (e) => e.stopPropagation());
+                btn.addEventListener("mousedown", (e) => e.stopPropagation());
+            }
+            btnUp.addEventListener("click", (e) => {
+                e.stopPropagation();
+                const mult = e.shiftKey ? 5 : 1;
+                commitVal((Number(w?.value ?? inp.value) || 0) + step * mult);
+            });
+            btnDown.addEventListener("click", (e) => {
+                e.stopPropagation();
+                const mult = e.shiftKey ? 5 : 1;
+                commitVal((Number(w?.value ?? inp.value) || 0) - step * mult);
+            });
+
+            spinCol.append(btnUp, btnDown);
+            box.append(inp, spinCol);
+
+            inp.addEventListener("change", commit);
+            attachHorizontalDragNumber(inp, {
+                min,
+                max,
+                step,
+                decimals,
+                pxPerStep: 8,
+                onDragChange: (v) => {
+                    commitWidget(w, v);
+                },
+                onDragEnd: commit,
+            });
+            return { box, inp, fmt };
+        };
+
+        const makeBridgeCheckbox = (w) => {
+            const chk = document.createElement("input");
+            chk.type = "checkbox";
+            chk.className = "h3cc-b-chk";
+            chk.checked = Boolean(w?.value);
+            chk.addEventListener("pointerdown", (e) => e.stopPropagation());
+            chk.addEventListener("change", (e) => {
+                e.stopPropagation();
+                commitWidget(w, Boolean(chk.checked));
+                syncAioControls?.();
+            });
+            return chk;
+        };
+
+        // Build SAMPLER & UPSCALE Bridge-style card
+        bridgeCardEl = document.createElement("div");
+        bridgeCardEl.className = "h3cc-bridge-card";
+
+        const bHead = document.createElement("div");
+        bHead.className = "h3cc-bridge-head";
+        const bTitle = document.createElement("span");
+        bTitle.className = "h3cc-bridge-title";
+        bTitle.textContent = "SAMPLER & UPSCALE";
+        const bSummary = document.createElement("span");
+        bSummary.className = "h3cc-bridge-summary";
+        const bCompactBtn = document.createElement("button");
+        bCompactBtn.type = "button";
+        bCompactBtn.className = "h3cc-bridge-compact-btn";
+        bCompactBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+        bCompactBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            state.samplerCompact = !Boolean(state.samplerCompact);
+            syncAioControls?.();
+            saveState();
+        });
+        bHead.append(bTitle, bSummary, bCompactBtn);
+
+        const bBody = document.createElement("div");
+        bBody.className = "h3cc-bridge-body";
+
+        // Sampler & Scheduler
+        const selSampler = makeBridgeSelect(wSampler, ["res_multistep", "euler"]);
+        const selSched = makeBridgeSelect(wSched, ["simple", "normal"]);
+        const rSampler = makeBridgeRow("Sampler", selSampler);
+        const rSched = makeBridgeRow("Scheduler", selSched);
+
+        // Steps & Seed (Bridge-style [ 231801027 ] [🔀])
+        const numSteps = makeBridgeNumber(wSteps, { min: 1, max: 100, step: 1, decimals: 0, fallback: 8 });
+        const rSteps = makeBridgeRow("Steps", numSteps.box, "1st-pass sampling steps (drag horizontally or type)");
+
+        const seedWrap = document.createElement("div");
+        seedWrap.className = "h3cc-b-seed-wrap";
+        const inpSeed = document.createElement("input");
+        inpSeed.type = "text";
+        inpSeed.inputMode = "numeric";
+        inpSeed.className = "h3cc-b-seed-inp";
+        inpSeed.value = String(Math.floor(Number(wSeed?.value ?? 0)));
+        inpSeed.addEventListener("change", () => {
+            const v = Math.max(0, Math.floor(Number(inpSeed.value) || 0));
+            inpSeed.value = String(v);
+            commitWidget(wSeed, v);
+            syncAioControls?.();
+        });
+
+        const btnSeedShuffle = document.createElement("button");
+        btnSeedShuffle.type = "button";
+        btnSeedShuffle.className = "h3cc-b-seed-btn";
+        btnSeedShuffle.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>`;
+        btnSeedShuffle.addEventListener("pointerdown", (e) => e.stopPropagation());
+        btnSeedShuffle.addEventListener("click", (e) => {
+            e.stopPropagation();
+            if (e.shiftKey) {
+                const rolled = randomSeedValue();
+                commitWidget(wSeed, rolled);
+                inpSeed.value = String(rolled);
+            } else {
+                const nextMode = (state.seedMode || "randomize") === "randomize" ? "fixed" : "randomize";
+                state.seedMode = nextMode;
+                if (nextMode === "randomize") {
+                    const rolled = randomSeedValue();
+                    commitWidget(wSeed, rolled);
+                    inpSeed.value = String(rolled);
+                }
+                saveState();
+            }
+            syncAioControls?.();
+        });
+        seedWrap.append(inpSeed, btnSeedShuffle);
+        const rSeed = makeBridgeRow("Seed", seedWrap, "Seed value (click shuffle icon to toggle auto-randomize, Shift+click to roll now)");
+
+        rollAioSeedIfRandom = () => {
+            if ((state.seedMode || "randomize") === "randomize" && wSeed) {
+                const nextSeed = randomSeedValue();
+                commitWidget(wSeed, nextSeed);
+                inpSeed.value = String(nextSeed);
+            }
+        };
+
+        // Chained CCW rows (auto-hidden when Fuse != chained-ccw)
+        const ccwDiv = document.createElement("div");
+        ccwDiv.className = "h3cc-b-div";
+        const numAnchorV = makeBridgeNumber(wAnchorV, { min: 0, max: 1, step: 0.05, decimals: 2, fallback: 1.0 });
+        const numAnchorA = makeBridgeNumber(wAnchorA, { min: 0, max: 1, step: 0.05, decimals: 2, fallback: 1.0 });
+        const numAudFade = makeBridgeNumber(wAudFade, { min: 0, max: 16, step: 1, decimals: 0, fallback: 2 });
+        const chkSeedOff = makeBridgeCheckbox(wSeedOff);
+
+        const rAnchorV = makeBridgeRow("Anchor V", numAnchorV.box, "Video overlap lock strength (1.0 = zero ghosting)");
+        const rAnchorA = makeBridgeRow("Anchor A", numAnchorA.box, "Audio overlap lock strength (1.0 = exact lock)");
+        const rAudFade = makeBridgeRow("Audio Fade", numAudFade.box, "Audio boundary crossfade tokens (0 = hard splice)");
+        const rSeedOff = makeBridgeRow("Win Seed+", chkSeedOff, "Offset seed (+1) per window");
+
+        // Latent Upscale section
+        const upDiv = document.createElement("div");
+        upDiv.className = "h3cc-b-div";
+        const chkUp = makeBridgeCheckbox(wEnUp);
+        const numUpScale = makeBridgeNumber(wUpScale, { min: 1.0, max: 4.0, step: 0.1, decimals: 1, fallback: 1.5 });
+        const numUpSteps = makeBridgeNumber(wUpSteps, { min: 1, max: 50, step: 1, decimals: 0, fallback: 3 });
+        const numUpDen = makeBridgeNumber(wUpDenoise, { min: 0.05, max: 1.0, step: 0.05, decimals: 2, fallback: 0.30 });
+
+        const rUpEn = makeBridgeRow("Latent Upscale", chkUp, "Enable 2nd-pass Latent Upscale (skipped if model unconnected)");
+        const rUpScale = makeBridgeRow("Upscale Scale", numUpScale.box, "Resolution multiplier for 2nd-pass upscale");
+        const rUpSteps = makeBridgeRow("Upscale Steps", numUpSteps.box, "2nd-pass sampling steps");
+        const rUpDen = makeBridgeRow("Upscale Denoise", numUpDen.box, "2nd-pass denoise strength");
+
+        // Deflicker & Tiled Decode section
+        const defDiv = document.createElement("div");
+        defDiv.className = "h3cc-b-div";
+        const chkDef = makeBridgeCheckbox(wEnDef);
+        const numDefStr = makeBridgeNumber(wDefStr, { min: 0.0, max: 1.0, step: 0.05, decimals: 2, fallback: 1.0 });
+        const selDefDir = makeBridgeSelect(wDefDir, ["bidirectional", "forward", "backward"]);
+        const chkTiled = makeBridgeCheckbox(wTiledDec);
+
+        const rDefEn = makeBridgeRow("Deflicker", chkDef, "Enable VideoDeflicker (skipped if optical_flow_model unconnected)");
+        const rDefStr = makeBridgeRow("Deflicker Str", numDefStr.box, "VideoDeflicker strength");
+        const rDefDir = makeBridgeRow("Deflicker Dir", selDefDir, "VideoDeflicker direction");
+        const rTiled = makeBridgeRow("Tiled Decode", chkTiled, "Enable Tiled VAE Decode (lower VRAM)");
+
+        // Audio 1 (reference / driven) section — always visible, greyed out when ref_audio_1 is unconnected
+        const audDiv = document.createElement("div");
+        audDiv.className = "h3cc-b-div";
+        const selAudMode = makeBridgeSelect(wAudioMode, ["reference", "driven"]);
+        const numAudStr = makeBridgeNumber(wAudioStr, { min: 0.0, max: 1.0, step: 0.05, decimals: 2, fallback: 1.0 });
+
+        const rAudMode = makeBridgeRow("Audio 1 Mode", selAudMode, "When ref_audio_1 is connected: 'reference' (Ref2VA conditioning) or 'driven' (encode into audio latent)");
+        const rAudStr = makeBridgeRow("Audio Driven Str", numAudStr.box, "In 'driven' mode, audio latent lock strength (1.00 = exact driven audio)");
+
+        bBody.append(
+            rSampler, rSched,
+            rSteps, rSeed,
+            ccwDiv, rAnchorV, rAnchorA, rAudFade, rSeedOff,
+            audDiv, rAudMode, rAudStr,
+            upDiv, rUpEn, rUpScale, rUpSteps, rUpDen,
+            defDiv, rDefEn, rDefStr, rDefDir, rTiled
+        );
+        bridgeCardEl.append(bHead, bBody);
+
+        syncAioControls = () => {
+            const isCompact = Boolean(state.samplerCompact);
+            bridgeCardEl.classList.toggle("is-compact", isCompact);
+            bCompactBtn.textContent = isCompact ? "Expand" : "Compact";
+
+            if (wSampler?.value != null) selSampler.value = String(wSampler.value);
+            if (wSched?.value != null) selSched.value = String(wSched.value);
+            if (document.activeElement !== numSteps.inp) numSteps.inp.value = numSteps.fmt(Number(wSteps?.value ?? 8));
+            if (document.activeElement !== inpSeed) inpSeed.value = String(Math.floor(Number(wSeed?.value ?? 0)));
+
+            const isRand = (state.seedMode || "randomize") === "randomize";
+            btnSeedShuffle.classList.toggle("rand", isRand);
+            btnSeedShuffle.title = isRand
+                ? "Auto-randomize ON (click to fix seed, Shift+click to roll now)"
+                : "Seed Fixed (click to enable auto-randomize, Shift+click to roll now)";
+
+            const isCcw = String(wFuse?.value ?? "chained-ccw") === "chained-ccw";
+            for (const el of [ccwDiv, rAnchorV, rAnchorA, rAudFade, rSeedOff]) {
+                el.style.display = isCcw ? "" : "none";
+            }
+            if (document.activeElement !== numAnchorV.inp) numAnchorV.inp.value = numAnchorV.fmt(Number(wAnchorV?.value ?? 1.0));
+            if (document.activeElement !== numAnchorA.inp) numAnchorA.inp.value = numAnchorA.fmt(Number(wAnchorA?.value ?? 1.0));
+            if (document.activeElement !== numAudFade.inp) numAudFade.inp.value = numAudFade.fmt(Number(wAudFade?.value ?? 2));
+            chkSeedOff.checked = Boolean(wSeedOff?.value);
+
+            const upOn = Boolean(wEnUp?.value);
+            chkUp.checked = upOn;
+            for (const el of [rUpScale, rUpSteps, rUpDen]) el.classList.toggle("dimmed", !upOn);
+            if (document.activeElement !== numUpScale.inp) numUpScale.inp.value = numUpScale.fmt(Number(wUpScale?.value ?? 1.5));
+            if (document.activeElement !== numUpSteps.inp) numUpSteps.inp.value = numUpSteps.fmt(Number(wUpSteps?.value ?? 3));
+            if (document.activeElement !== numUpDen.inp) numUpDen.inp.value = numUpDen.fmt(Number(wUpDenoise?.value ?? 0.30));
+
+            const defOn = Boolean(wEnDef?.value);
+            chkDef.checked = defOn;
+            for (const el of [rDefStr, rDefDir]) el.classList.toggle("dimmed", !defOn);
+            if (document.activeElement !== numDefStr.inp) numDefStr.inp.value = numDefStr.fmt(Number(wDefStr?.value ?? 1.0));
+            if (wDefDir?.value != null) selDefDir.value = String(wDefDir.value);
+            chkTiled.checked = Boolean(wTiledDec?.value);
+
+            const refAud1Linked = isInputConnected(node, "ref_audio_1");
+            if (wAudioMode?.value != null) selAudMode.value = String(wAudioMode.value);
+            if (document.activeElement !== numAudStr.inp) numAudStr.inp.value = numAudStr.fmt(Number(wAudioStr?.value ?? 1.0));
+            const isDrivenMode = String(wAudioMode?.value ?? "reference") === "driven";
+
+            rAudMode.classList.toggle("disabled", !refAud1Linked);
+            selAudMode.disabled = !refAud1Linked;
+
+            const audStrDisabled = !refAud1Linked || !isDrivenMode;
+            rAudStr.classList.toggle("disabled", !refAud1Linked);
+            rAudStr.classList.toggle("dimmed", refAud1Linked && !isDrivenMode);
+            numAudStr.inp.disabled = audStrDisabled;
+            for (const btn of numAudStr.box.querySelectorAll("button")) {
+                btn.disabled = audStrDisabled;
+            }
+
+            const parts = [
+                `${selSampler.value}/${selSched.value}`,
+                `${Math.round(Number(wSteps?.value ?? 8))}st`,
+                ...(refAud1Linked && isDrivenMode ? [`Aud:Driven(${Number(wAudioStr?.value ?? 1.0).toFixed(2)})`] : []),
+                upOn ? `Up ${Number(wUpScale?.value ?? 1.5).toFixed(1)}x` : "Up OFF",
+                defOn ? `Def ${Number(wDefStr?.value ?? 1.0).toFixed(2)}` : "Def OFF",
+            ];
+            bSummary.textContent = parts.join(" • ");
+        };
+    }
+
+    // --- Interactive Overlap Timeline ---
+    const timelineEl = document.createElement("div");
+    timelineEl.className = "h3cc-timeline";
+
+    // --- Tail-Overlap Fit Suggestion Bar (auto-shown when last window pulls back) ---
+    const fitBarEl = document.createElement("div");
+    fitBarEl.className = "h3cc-fitbar";
+    const fitLabelEl = document.createElement("span");
+    fitLabelEl.className = "h3cc-fit-label";
+    const fitChipsEl = document.createElement("div");
+    fitChipsEl.className = "h3cc-fit-chips";
+    fitBarEl.append(fitLabelEl, fitChipsEl);
+
+    // --- Timeline Bottom Resize Handle ---
+    const tlHandle = document.createElement("div");
+    tlHandle.className = "h3cc-tl-resize-handle";
+    tlHandle.title = "Drag up/down to resize timeline height";
+    const tlGrip = document.createElement("div");
+    tlGrip.className = "h3cc-resize-grip";
+    tlHandle.appendChild(tlGrip);
+
+    // --- Helper: Create Per-Prompt Vertical Resize Guide Handle ---
+    const createCardResizeHandle = (textareaEl, getH, setH) => {
+        const handle = document.createElement("div");
+        handle.className = "h3cc-card-resize-handle";
+        handle.title = "Drag up/down to resize this prompt box (double-click to reset)";
+        const grip = document.createElement("div");
+        grip.className = "h3cc-resize-grip";
+        handle.appendChild(grip);
+
+        attachVerticalResizeHandle(handle, {
+            onDelta: (dy) => {
+                const next = clampNum(getH() + dy, MIN_CARD_TA_H, MAX_CARD_TA_H, DEFAULT_CARD_TA_H);
+                setH(next);
+                textareaEl.style.height = `${Math.round(next)}px`;
+            },
+            onEnd: () => saveState(),
+        });
+
+        handle.addEventListener("dblclick", (e) => {
+            e.stopPropagation();
+            setH(DEFAULT_CARD_TA_H);
+            textareaEl.style.height = `${DEFAULT_CARD_TA_H}px`;
+            saveState();
+        });
+
+        return handle;
+    };
+
+    // --- Prompt Scroll Area ---
+    const promptFrame = document.createElement("div");
+    promptFrame.className = "h3cc-prompt-frame";
+
+    const scrollEl = document.createElement("div");
+    scrollEl.className = "h3cc-scroll";
+
+    // Global prompt card (with its own vertical resize guide handle)
+    const globalCard = document.createElement("div");
+    globalCard.className = "h3cc-card global";
+
+    const globalHead = document.createElement("div");
+    globalHead.className = "h3cc-card-head";
+    const globalTitle = document.createElement("div");
+    globalTitle.className = "h3cc-card-title";
+    const globalTitleTxt = document.createElement("span");
+    globalTitleTxt.textContent = "Global Prompt";
+    const globalLinkTag = document.createElement("span");
+    globalLinkTag.className = "h3cc-link-tag";
+    globalLinkTag.textContent = "prompt_global linked";
+    globalLinkTag.style.display = "none";
+    globalTitle.append(globalTitleTxt, globalLinkTag);
+
+    const globalClearBtn = document.createElement("button");
+    globalClearBtn.type = "button";
+    globalClearBtn.className = "h3cc-mini-btn";
+    globalClearBtn.textContent = "Clear";
+    globalHead.append(globalTitle, globalClearBtn);
+
+    const globalTextarea = document.createElement("textarea");
+    globalTextarea.className = "h3cc-textarea";
+    globalTextarea.placeholder = "Base style, character (<Picture 1>), lighting, audio mood...";
+    globalTextarea.value = state.global;
+    globalTextarea.style.height = `${Math.round(state.globalPromptH)}px`;
+
+    globalTextarea.addEventListener("input", () => {
+        state.global = globalTextarea.value;
+        saveState();
+    });
+    globalClearBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.global = "";
+        globalTextarea.value = "";
+        saveState();
+    });
+
+    const globalResizeHandle = createCardResizeHandle(
+        globalTextarea,
+        () => state.globalPromptH,
+        (v) => { state.globalPromptH = v; }
+    );
+
+    globalCard.append(globalHead, globalTextarea, globalResizeHandle);
+
+    const windowsContainer = document.createElement("div");
+    windowsContainer.style.cssText = "display:flex;flex-direction:column;gap:6px;";
+    scrollEl.append(globalCard, windowsContainer);
+    promptFrame.append(scrollEl);
+
+    // --- Footer Hint ---
+    const footerEl = document.createElement("div");
+    footerEl.className = "h3cc-footer";
+    footerEl.innerHTML = isAIO ? "<span>All-in-One: <b>Conditioning → Sampler → Upscale → Decode → Deflicker</b></span><span>Pass-1 Audio Safe</span>" : "<span>Connect <b>model</b> directly (auto H3 Context Windows) or wire ctx_len/ov</span><span>split_conds = True</span>";
+
+    if (bridgeCardEl) {
+        root.append(topBar, statusBar, paramsBox, bridgeCardEl, timelineEl, tlHandle, fitBarEl, promptFrame, footerEl);
+    } else {
+        root.append(topBar, statusBar, paramsBox, timelineEl, tlHandle, fitBarEl, promptFrame, footerEl);
+    }
+
+    // Prevent canvas zoom/key hijacking inside interactive areas
+    for (const evName of ["wheel", "keydown", "keyup", "keypress"]) {
+        root.addEventListener(evName, (e) => {
+            if (
+                e.target &&
+                (e.target.tagName === "TEXTAREA" ||
+                    e.target.tagName === "INPUT" ||
+                    e.target.tagName === "SELECT" ||
+                    scrollEl.contains(e.target) ||
+                    timelineEl.contains(e.target))
+            ) {
+                e.stopPropagation();
+            }
+        });
+    }
+
+    // --- Apply Section Heights ---
+    const applySectionHeights = () => {
+        timelineEl.style.height = `${Math.round(state.timelineH)}px`;
+        globalTextarea.style.height = `${Math.round(state.globalPromptH)}px`;
+    };
+
+    attachVerticalResizeHandle(tlHandle, {
+        onDelta: (dy) => {
+            state.timelineH = clampNum(state.timelineH + dy, MIN_TL_H, MAX_TL_H, DEFAULT_TL_H);
+            applySectionHeights();
+        },
+        onEnd: () => saveState(),
+    });
+
+    // --- Sync Controls + Linked External Inputs ---
+    let lastLayoutKey = "";
+    const linkedPreview = { duration: null, width: null, height: null, ctxLen: null, overlap: null };
+    const windowTextareas = [];
+    const windowLinkTags = [];
+    const windowCards = [];
+    const timelineBars = [];
+    let activeEncodingWin = -1;
+
+    const syncLinkedInputsAndControls = () => {
+        const durLinked = isInputConnected(node, "duration_in");
+        const wLinked = isInputConnected(node, "width_in");
+        const hLinked = isInputConnected(node, "height_in");
+        const lenLinked = isInputConnected(node, "ctx_len_in");
+        const ovLinked = isInputConnected(node, "overlap_in");
+        const globalLinked = isInputConnected(node, "prompt_global");
+
+        fldDur.classList.toggle("linked", durLinked);
+        fldW.classList.toggle("linked", wLinked);
+        fldH.classList.toggle("linked", hLinked);
+        fldLen.classList.toggle("linked", lenLinked);
+        fldOv.classList.toggle("linked", ovLinked);
+
+        // Read upstream values without clobbering user's own widget values.
+        // Priority: live readable upstream -> last executed resolved value -> widget value (never shows "auto").
+        if (durLinked) {
+            const extDur = tryReadLinkedNumber(node, "duration_in");
+            if (extDur !== null) {
+                linkedPreview.duration = Number(clampNum(extDur, 0.2, 150.0, 20.0).toFixed(2));
+            } else if (linkedPreview.duration === null && state.resolved?.duration !== null) {
+                linkedPreview.duration = state.resolved.duration;
+            }
+        } else {
+            linkedPreview.duration = null;
+        }
+
+        if (wLinked) {
+            const extW = tryReadLinkedNumber(node, "width_in");
+            if (extW !== null && extW >= 32) {
+                linkedPreview.width = snapMultiple(extW, 32, 32, 4096);
+            } else if (linkedPreview.width === null && state.resolved?.width !== null) {
+                linkedPreview.width = state.resolved.width;
+            }
+        } else {
+            linkedPreview.width = null;
+        }
+
+        if (hLinked) {
+            const extH = tryReadLinkedNumber(node, "height_in");
+            if (extH !== null && extH >= 32) {
+                linkedPreview.height = snapMultiple(extH, 32, 32, 4096);
+            } else if (linkedPreview.height === null && state.resolved?.height !== null) {
+                linkedPreview.height = state.resolved.height;
+            }
+        } else {
+            linkedPreview.height = null;
+        }
+
+        if (lenLinked) {
+            const extLen = tryReadLinkedNumber(node, "ctx_len_in");
+            if (extLen !== null && extLen >= 5) {
+                linkedPreview.ctxLen = alignFrameCount(Math.max(22, Math.round(extLen)));
+            } else if (linkedPreview.ctxLen === null && state.resolved?.ctxLen !== null) {
+                linkedPreview.ctxLen = state.resolved.ctxLen;
+            }
+        } else {
+            linkedPreview.ctxLen = null;
+        }
+
+        if (ovLinked) {
+            const extOv = tryReadLinkedNumber(node, "overlap_in");
+            if (extOv !== null && extOv >= 1) {
+                const effL = lenLinked && linkedPreview.ctxLen !== null
+                    ? linkedPreview.ctxLen
+                    : alignFrameCount(Math.max(22, Number(wCtxLen?.value ?? 124)));
+                const maxOv = Math.max(5, effL - 17);
+                linkedPreview.overlap = Math.min(maxOv, alignFrameCount(Math.max(5, Math.round(extOv))));
+            } else if (linkedPreview.overlap === null && state.resolved?.overlap !== null) {
+                linkedPreview.overlap = state.resolved.overlap;
+            }
+        } else {
+            linkedPreview.overlap = null;
+        }
+
+        if (document.activeElement !== inpDur) {
+            const showDur = durLinked && linkedPreview.duration !== null
+                ? linkedPreview.duration
+                : Number(wDur?.value ?? 20.0);
+            inpDur.value = Number(showDur).toFixed(1);
+        }
+        if (document.activeElement !== inpW) {
+            const showW = wLinked && linkedPreview.width !== null
+                ? linkedPreview.width
+                : Math.round(Number(wWidth?.value ?? 1344));
+            inpW.value = String(showW);
+        }
+        if (document.activeElement !== inpH) {
+            const showH = hLinked && linkedPreview.height !== null
+                ? linkedPreview.height
+                : Math.round(Number(wHeight?.value ?? 768));
+            inpH.value = String(showH);
+        }
+        if (document.activeElement !== inpLen) {
+            const showLen = lenLinked && linkedPreview.ctxLen !== null
+                ? linkedPreview.ctxLen
+                : Math.round(Number(wCtxLen?.value ?? 124));
+            inpLen.value = String(showLen);
+        }
+        if (document.activeElement !== inpOv) {
+            const showOv = ovLinked && linkedPreview.overlap !== null
+                ? linkedPreview.overlap
+                : Math.round(Number(wCtxOv?.value ?? 39));
+            inpOv.value = String(showOv);
+        }
+        selRefSize.value = String(wRefSize?.value ?? "match");
+        selJoinMode.value = String(wJoinMode?.value ?? "global_then_window");
+        if (wFuse?.value != null) selFuse.value = String(wFuse.value);
+        updateFreenoiseBtn(wFreenoise?.value ?? true);
+
+        // Update Global Prompt external-link visual state
+        globalCard.classList.toggle("ext-linked", globalLinked);
+        globalLinkTag.style.display = globalLinked ? "inline-block" : "none";
+        globalTextarea.classList.toggle("ext-disabled", globalLinked);
+
+        // Update Window #1..N external-link visual state
+        for (let i = 0; i < windowCards.length; i++) {
+            const linked = isInputConnected(node, `prompt_${i + 1}`);
+            windowCards[i]?.classList.toggle("ext-linked", linked);
+            if (windowLinkTags[i]) windowLinkTags[i].style.display = linked ? "inline-block" : "none";
+            windowTextareas[i]?.classList.toggle("ext-disabled", linked);
+        }
+        syncAioControls?.();
+    };
+
+    const rebuildWindows = (force = false) => {
+        const durLinked = isInputConnected(node, "duration_in");
+        const lenLinked = isInputConnected(node, "ctx_len_in");
+        const ovLinked = isInputConnected(node, "overlap_in");
+        const winLinked = lenLinked || ovLinked;
+        const dur = durLinked && linkedPreview.duration !== null
+            ? linkedPreview.duration
+            : Number(wDur?.value ?? 20.0);
+        const cLen = lenLinked && linkedPreview.ctxLen !== null
+            ? linkedPreview.ctxLen
+            : Number(wCtxLen?.value ?? 124);
+        const cOv = ovLinked && linkedPreview.overlap !== null
+            ? linkedPreview.overlap
+            : Number(wCtxOv?.value ?? 39);
+        const layout = computeH3Windows(dur, cLen, cOv);
+        const key = `${layout.totalFrames}|${layout.ctxLenFrames}|${layout.ctxOvFrames}|${layout.windows.length}|${durLinked ? 1 : 0}|${winLinked ? 1 : 0}`;
+        if (!force && key === lastLayoutKey) return;
+        lastLayoutKey = key;
+
+        while (state.windows.length < layout.windows.length) {
+            state.windows.push("");
+        }
+        while (state.windowHeights.length < layout.windows.length) {
+            state.windowHeights.push(DEFAULT_CARD_TA_H);
+        }
+
+        statsEl.textContent = `${layout.totalSec.toFixed(1)}s (${layout.totalFrames}f / ${layout.totalLat} lat) • Win ${layout.ctxLenFrames}f • Ov ${layout.ctxOvFrames}f`;
+        badgeEl.textContent = `${layout.windows.length} ${layout.windows.length === 1 ? "Window" : "Windows"}`;
+
+        // Timeline bars
+        timelineEl.innerHTML = "";
+        timelineBars.length = 0;
+        layout.windows.forEach((w) => {
+            const row = document.createElement("div");
+            row.className = "h3cc-tl-row";
+            const bar = document.createElement("div");
+            bar.className = "h3cc-tl-bar";
+            if (w.index === activeEncodingWin) bar.classList.add("active-win");
+            bar.style.left = `${(w.startRatio * 100).toFixed(2)}%`;
+            bar.style.width = `${Math.max(5, (w.endRatio - w.startRatio) * 100).toFixed(2)}%`;
+            const spanLat = Math.max(1, w.endLat - w.startLat);
+            const prevW = w.index > 0 ? layout.windows[w.index - 1] : null;
+            const nextW = w.index + 1 < layout.windows.length ? layout.windows[w.index + 1] : null;
+            if (prevW && prevW.endLat > w.startLat) {
+                const leftOvPct = Math.min(100, ((prevW.endLat - w.startLat) / spanLat) * 100);
+                const ovL = document.createElement("span");
+                ovL.className = "h3cc-tl-ov";
+                ovL.style.left = "0%";
+                ovL.style.width = `${leftOvPct.toFixed(2)}%`;
+                bar.appendChild(ovL);
+            }
+            if (nextW && nextW.startLat < w.endLat) {
+                const rightOvPct = Math.min(100, ((w.endLat - nextW.startLat) / spanLat) * 100);
+                const ovR = document.createElement("span");
+                ovR.className = "h3cc-tl-ov";
+                ovR.style.right = "0%";
+                ovR.style.width = `${rightOvPct.toFixed(2)}%`;
+                bar.appendChild(ovR);
+            }
+            const lbl = document.createElement("span");
+            lbl.className = "h3cc-tl-label";
+            lbl.textContent = `W${w.index + 1} (${w.startSec.toFixed(1)}–${w.endSec.toFixed(1)}s)`;
+            bar.appendChild(lbl);
+            bar.title = `Window #${w.index + 1}: ${w.startSec.toFixed(2)}s – ${w.endSec.toFixed(2)}s (frames ${w.startFrame}–${w.endFrame}, lat ${w.startLat}–${w.endLat})`;
+            bar.addEventListener("click", (e) => {
+                e.stopPropagation();
+                const ta = windowTextareas[w.index];
+                if (ta) {
+                    ta.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                    ta.focus();
+                }
+            });
+            row.appendChild(bar);
+            timelineEl.appendChild(row);
+            timelineBars.push(bar);
+        });
+
+        // Update Tail-Overlap Fit suggestion bar
+        const fitOptions = computeFitOptions(layout, durLinked, winLinked);
+        fitChipsEl.innerHTML = "";
+        if (fitOptions && fitOptions.length > 0) {
+            fitLabelEl.textContent = `Tail +${layout.tailExtraSec.toFixed(1)}s (${layout.tailExtraFrames}f):`;
+            for (const opt of fitOptions) {
+                const chip = document.createElement("button");
+                chip.type = "button";
+                chip.className = "h3cc-fit-chip";
+                chip.textContent = opt.label;
+                chip.title = opt.title;
+                chip.addEventListener("pointerdown", (e) => e.stopPropagation());
+                chip.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                    if (opt.kind === "duration") {
+                        inpDur.value = opt.durationSec.toFixed(1);
+                        commitWidget(wDur, opt.durationSec);
+                    } else if (opt.kind === "window") {
+                        inpLen.value = String(opt.ctxLenFrames);
+                        inpOv.value = String(opt.ctxOvFrames);
+                        commitWidget(wCtxLen, opt.ctxLenFrames);
+                        commitWidget(wCtxOv, opt.ctxOvFrames);
+                    }
+                    rebuildWindows(true);
+                });
+                fitChipsEl.appendChild(chip);
+            }
+            fitBarEl.classList.add("visible");
+        } else {
+            fitBarEl.classList.remove("visible");
+        }
+
+        // Dynamic window prompt cards
+        windowsContainer.innerHTML = "";
+        windowTextareas.length = 0;
+        windowLinkTags.length = 0;
+        windowCards.length = 0;
+
+        layout.windows.forEach((w) => {
+            const card = document.createElement("div");
+            card.className = "h3cc-card";
+
+            const head = document.createElement("div");
+            head.className = "h3cc-card-head";
+
+            const title = document.createElement("div");
+            title.className = "h3cc-card-title";
+            const lblSpan = document.createElement("span");
+            lblSpan.textContent = `Window #${w.index + 1}`;
+            const timeTag = document.createElement("span");
+            timeTag.className = "h3cc-time-tag";
+            timeTag.textContent = `${w.startSec.toFixed(1)}s – ${w.endSec.toFixed(1)}s (${w.startFrame}–${w.endFrame}f)`;
+            const linkTag = document.createElement("span");
+            linkTag.className = "h3cc-link-tag";
+            linkTag.textContent = `prompt_${w.index + 1} linked`;
+            linkTag.style.display = "none";
+            title.append(lblSpan, timeTag, linkTag);
+
+            const actions = document.createElement("div");
+            actions.style.cssText = "display:flex;gap:4px;";
+
+            if (w.index > 0) {
+                const copyBtn = document.createElement("button");
+                copyBtn.type = "button";
+                copyBtn.className = "h3cc-mini-btn";
+                copyBtn.textContent = "Copy prev";
+                copyBtn.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                    const prevVal = state.windows[w.index - 1] || "";
+                    state.windows[w.index] = prevVal;
+                    ta.value = prevVal;
+                    saveState();
+                });
+                actions.appendChild(copyBtn);
+            }
+
+            const clearBtn = document.createElement("button");
+            clearBtn.type = "button";
+            clearBtn.className = "h3cc-mini-btn";
+            clearBtn.textContent = "Clear";
+            actions.appendChild(clearBtn);
+
+            head.append(title, actions);
+
+            const ta = document.createElement("textarea");
+            ta.className = "h3cc-textarea";
+            ta.placeholder = `Action / scene progression for Window #${w.index + 1}...`;
+            ta.value = state.windows[w.index] || "";
+            const initH = clampNum(state.windowHeights[w.index], MIN_CARD_TA_H, MAX_CARD_TA_H, DEFAULT_CARD_TA_H);
+            state.windowHeights[w.index] = initH;
+            ta.style.height = `${Math.round(initH)}px`;
+
+            ta.addEventListener("input", () => {
+                state.windows[w.index] = ta.value;
+                saveState();
+            });
+            clearBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                state.windows[w.index] = "";
+                ta.value = "";
+                saveState();
+            });
+
+            const cardResizeHandle = createCardResizeHandle(
+                ta,
+                () => state.windowHeights[w.index] ?? DEFAULT_CARD_TA_H,
+                (v) => { state.windowHeights[w.index] = v; }
+            );
+
+            card.append(head, ta, cardResizeHandle);
+            windowsContainer.appendChild(card);
+            windowTextareas.push(ta);
+            windowLinkTags.push(linkTag);
+            windowCards.push(card);
+        });
+
+        syncLinkedInputsAndControls();
+        saveState();
+    };
+
+    // --- Input Bindings + Horizontal Drag ---
+    const applyDur = () => {
+        const v = Number(clampNum(inpDur.value, 0.2, 150.0, 20.0).toFixed(1));
+        inpDur.value = v.toFixed(1);
+        commitWidget(wDur, v);
+        rebuildWindows(false);
+    };
+    const applyW = () => {
+        const v = snapMultiple(inpW.value, 32, 32, 4096);
+        inpW.value = String(v);
+        commitWidget(wWidth, v);
+    };
+    const applyH = () => {
+        const v = snapMultiple(inpH.value, 32, 32, 4096);
+        inpH.value = String(v);
+        commitWidget(wHeight, v);
+    };
+    const applyLen = () => {
+        const v = snapToH3Grid(inpLen.value, 22);
+        inpLen.value = String(v);
+        commitWidget(wCtxLen, v);
+        const maxOv = Math.max(5, v - 17);
+        const curOv = snapToH3Grid(wCtxOv?.value ?? 39, 5);
+        if (curOv > maxOv) {
+            inpOv.value = String(maxOv);
+            commitWidget(wCtxOv, maxOv);
+        }
+        rebuildWindows(false);
+    };
+    const applyOv = () => {
+        const curLen = snapToH3Grid(wCtxLen?.value ?? 124, 22);
+        const maxOv = Math.max(5, curLen - 17);
+        const v = Math.min(maxOv, snapToH3Grid(inpOv.value, 5));
+        inpOv.value = String(v);
+        commitWidget(wCtxOv, v);
+        rebuildWindows(false);
+    };
+
+    inpDur.addEventListener("change", applyDur);
+    inpW.addEventListener("change", applyW);
+    inpH.addEventListener("change", applyH);
+    inpLen.addEventListener("change", applyLen);
+    inpOv.addEventListener("change", applyOv);
+
+    selRefSize.addEventListener("change", () => commitWidget(wRefSize, selRefSize.value));
+    selJoinMode.addEventListener("change", () => commitWidget(wJoinMode, selJoinMode.value));
+    selFuse.addEventListener("change", () => { commitWidget(wFuse, selFuse.value); syncAioControls?.(); });
+
+    attachHorizontalDragNumber(inpDur, {
+        min: 0.2,
+        max: 150.0,
+        step: 0.5,
+        decimals: 1,
+        pxPerStep: 8,
+        onDragChange: (v) => {
+            commitWidget(wDur, v);
+            rebuildWindows(false);
+        },
+        onDragEnd: applyDur,
+    });
+    attachHorizontalDragNumber(inpW, {
+        min: 32,
+        max: 4096,
+        step: 32,
+        pxPerStep: 8,
+        onDragChange: (v) => {
+            const s = snapMultiple(v, 32, 32, 4096);
+            inpW.value = String(s);
+            commitWidget(wWidth, s);
+        },
+        onDragEnd: applyW,
+    });
+    attachHorizontalDragNumber(inpH, {
+        min: 32,
+        max: 4096,
+        step: 32,
+        pxPerStep: 8,
+        onDragChange: (v) => {
+            const s = snapMultiple(v, 32, 32, 4096);
+            inpH.value = String(s);
+            commitWidget(wHeight, s);
+        },
+        onDragEnd: applyH,
+    });
+    attachHorizontalDragNumber(inpLen, {
+        min: 22,
+        max: 1025,
+        step: 17,
+        pxPerStep: 12,
+        onDragChange: (v) => {
+            const s = snapToH3Grid(v, 22);
+            inpLen.value = String(s);
+            commitWidget(wCtxLen, s);
+            rebuildWindows(false);
+        },
+        onDragEnd: applyLen,
+    });
+    attachHorizontalDragNumber(inpOv, {
+        min: 5,
+        max: 1008,
+        step: 17,
+        pxPerStep: 12,
+        onDragChange: (v) => {
+            const curLen = snapToH3Grid(wCtxLen?.value ?? 124, 22);
+            const maxOv = Math.max(5, curLen - 17);
+            const s = Math.min(maxOv, snapToH3Grid(v, 5));
+            inpOv.value = String(s);
+            commitWidget(wCtxOv, s);
+            rebuildWindows(false);
+        },
+        onDragEnd: applyOv,
+    });
+
+    // --- Collapsible I/O Controller ---
+    const ioCtrl = installCollapsibleIoSlots(node, {
+        buttonEl: ioBtn,
+        getRoot: () => root,
+        getCollapsed: () => Boolean(state.slotsCollapsed),
+        setCollapsed: (v) => {
+            state.slotsCollapsed = Boolean(v);
+        },
+        onAfterChange: () => saveState(),
+    });
+
+    // --- Add DOM Widget ---
+    const domWidget = node.addDOMWidget("h3cc_ui", "H3CC_UI", root, {
+        serialize: false,
+        hideOnZoom: false,
+        getMinHeight: () => MIN_DOM_H,
+    });
+    if (domWidget) {
+        // Keep computeSize constant so LiteGraph (Nodes 1.0) never enters an infinite growth loop
+        domWidget.computeSize = (width) => [Math.max(MIN_W, width || DEFAULT_W), MIN_DOM_H];
+        domWidget.computeLayoutSize = () => ({
+            minWidth: MIN_W,
+            minHeight: MIN_DOM_H,
+            maxHeight: 1600,
+        });
+
+        // In Nodes 1.0 (Canvas), stretch DOM widget height to fill remaining node space
+        // so the prompt area never clips with empty gray space underneath.
+        if (typeof domWidget.draw === "function" && !domWidget.__h3ccDrawWrapped) {
+            const origDraw = domWidget.draw;
+            domWidget.__h3ccDrawWrapped = true;
+            domWidget.draw = function (ctx, targetNode, widgetWidth, y, widgetHeight) {
+                const hasSize = isSizePair(targetNode?.size);
+                const nodeH = hasSize ? Number(targetNode.size[1]) || 0 : 0;
+                const safeY = Number.isFinite(Number(y)) ? Math.max(0, Number(y)) : 0;
+                const availH =
+                    nodeH > 0
+                        ? Math.max(MIN_DOM_H, Math.round(nodeH - safeY - 10))
+                        : Math.max(MIN_DOM_H, Math.round(Number(widgetHeight) || MIN_DOM_H));
+                this.computedHeight = availH;
+                if (this.element && this.element.style) {
+                    this.element.style.height = `${availH}px`;
+                }
+                return origDraw.call(this, ctx, targetNode, widgetWidth, safeY, availH);
+            };
+        }
+    }
+
+    // --- Node Lifecycle Hooks ---
+    const prevOnResize = node.onResize;
+    node.onResize = function (size) {
+        if (isSizePair(size)) {
+            state.size = [Math.max(MIN_W, Math.round(size[0])), Math.max(440, Math.round(size[1]))];
+            saveState();
+        }
+        ioCtrl.refreshCanvasIfCollapsed();
+        return prevOnResize ? prevOnResize.apply(this, arguments) : undefined;
+    };
+
+    const prevOnConnectionsChange = node.onConnectionsChange;
+    node.onConnectionsChange = function () {
+        const r = prevOnConnectionsChange ? prevOnConnectionsChange.apply(this, arguments) : undefined;
+        syncDynamicInputs(node);
+        syncLinkedInputsAndControls();
+        rebuildWindows(false);
+        ioCtrl.updateButton();
+        if (state.slotsCollapsed) ioCtrl.applyCollapse(true);
+        return r;
+    };
+
+    // Reflect resolved external inputs from backend execution (duration_in / width_in / height_in / ctx_len_in / overlap_in)
+    const prevOnExecuted = node.onExecuted;
+    node.onExecuted = function (message) {
+        const r = prevOnExecuted ? prevOnExecuted.apply(this, arguments) : undefined;
+        const info = message?.h3cc_resolved?.[0];
+        if (info && typeof info === "object") {
+            let resolvedChanged = false;
+            if (info.from_duration_in && typeof info.duration_sec === "number" && isInputConnected(node, "duration_in")) {
+                const d = Number(info.duration_sec.toFixed(2));
+                linkedPreview.duration = d;
+                state.resolved.duration = d;
+                resolvedChanged = true;
+            }
+            if (typeof info.width === "number" && isInputConnected(node, "width_in")) {
+                linkedPreview.width = info.width;
+                state.resolved.width = info.width;
+                resolvedChanged = true;
+            }
+            if (typeof info.height === "number" && isInputConnected(node, "height_in")) {
+                linkedPreview.height = info.height;
+                state.resolved.height = info.height;
+                resolvedChanged = true;
+            }
+            if (info.from_ctx_len_in && typeof info.ctx_len === "number" && isInputConnected(node, "ctx_len_in")) {
+                linkedPreview.ctxLen = info.ctx_len;
+                state.resolved.ctxLen = info.ctx_len;
+                resolvedChanged = true;
+            }
+            if (info.from_overlap_in && typeof info.overlap === "number" && isInputConnected(node, "overlap_in")) {
+                linkedPreview.overlap = info.overlap;
+                state.resolved.overlap = info.overlap;
+                resolvedChanged = true;
+            }
+            if (resolvedChanged) saveState();
+            syncLinkedInputsAndControls();
+            rebuildWindows(false);
+        }
+        return r;
+    };
+
+    const sanitizeWidgets = () => {
+        const numDefaults = {
+            duration_sec: 15.0,
+            width: 864,
+            height: 480,
+            context_length: 124,
+            context_overlap: 39,
+            steps: 8,
+            noise_seed: 0,
+            anchor_strength: 1.0,
+            audio_anchor_strength: 1.0,
+            audio_crossfade: 2,
+            upscale_scale: 1.5,
+            upscale_steps: 3,
+            upscale_denoise: 0.30,
+            deflicker_strength: 1.0,
+            deflicker_threshold: 0.10,
+            audio_driven_strength: 1.0,
+        };
+        for (const [wName, defVal] of Object.entries(numDefaults)) {
+            const w = getWidget(node, wName);
+            if (!w) continue;
+            const n = Number(w.value);
+            if (w.value === "" || w.value === null || w.value === undefined || !Number.isFinite(n)) {
+                w.value = defVal;
+            }
+        }
+        const wAm = getWidget(node, "audio_mode");
+        if (wAm && wAm.value !== "reference" && wAm.value !== "driven") {
+            wAm.value = "reference";
+        }
+    };
+
+    node._h3ccRefreshFromNode = () => {
+        sanitizeWidgets();
+        hideAllNativeWidgets();
+        syncDynamicInputs(node);
+        state = parseState(wState?.value, node.properties?.[PROP_KEY]);
+        globalTextarea.value = state.global;
+        if (root && !root.isConnected && domWidget) {
+            domWidget.element = root;
+        }
+        applySectionHeights();
+        syncLinkedInputsAndControls();
+        rebuildWindows(true);
+        ioCtrl.applyCollapse(true);
+        if (Array.isArray(state.size)) {
+            node.setSize([Math.max(MIN_W, state.size[0]), Math.max(440, state.size[1])]);
+        }
+    };
+
+    // --- Real-time Status & Progress Bar Event Listeners ---
+    let ranInCurrentQueue = false;
+    let isSelfExecuting = false;
+    let ownSamplerActive = false;
+    let ownSamplerFinished = false;
+    let activeExecutingNodeId = null;
+
+    // Collect ONLY the immediate downstream sampler node(s) fed by this node's
+    // `model` / `conditioning` outputs (stops at sampler boundary and never
+    // crosses into a 2nd-pass H3ContextConditioningRef2VA or 2nd-pass sampler).
+    const getOwnedSamplerNodeIds = () => {
+        const owned = new Set();
+        const g = node?.graph || app.graph;
+        if (!g || !Array.isArray(node.outputs)) return owned;
+
+        const queue = [];
+        const visited = new Set([String(node.id)]);
+        for (const out of node.outputs) {
+            if (!out || !Array.isArray(out.links)) continue;
+            const outName = String(out.name || "").toLowerCase();
+            if (outName !== "model" && outName !== "conditioning") continue;
+            for (const lid of out.links) {
+                const lk = getGraphLink(g, lid);
+                if (lk && lk.target_id != null) {
+                    queue.push({ id: lk.target_id, depth: 0 });
+                }
+            }
+        }
+
+        while (queue.length > 0) {
+            const { id, depth } = queue.shift();
+            const sid = String(id);
+            if (visited.has(sid) || depth > 8) continue;
+            visited.add(sid);
+
+            const targetNode = g.getNodeById?.(id);
+            if (!targetNode) continue;
+
+            const cls = String(targetNode.comfyClass || targetNode.type || "");
+            const clsLow = cls.toLowerCase();
+            if (TARGET_NODES.has(cls)) continue;
+
+            const isSampler =
+                clsLow.includes("sampler") &&
+                !clsLow.includes("select");
+            if (isSampler) {
+                owned.add(sid);
+                // Do not traverse past this node's own sampler (prevents picking up 2nd-pass upscale sampler)
+                continue;
+            }
+
+            if (Array.isArray(targetNode.outputs)) {
+                for (const out of targetNode.outputs) {
+                    if (!out || !Array.isArray(out.links)) continue;
+                    for (const lid of out.links) {
+                        const lk = getGraphLink(g, lid);
+                        if (lk && lk.target_id != null) {
+                            queue.push({ id: lk.target_id, depth: depth + 1 });
+                        }
+                    }
+                }
+            }
+        }
+        return owned;
+    };
+
+    const setActiveTimelineWindow = (winIdx) => {
+        activeEncodingWin = typeof winIdx === "number" ? winIdx : -1;
+        for (let i = 0; i < timelineBars.length; i++) {
+            timelineBars[i]?.classList.toggle("active-win", i === activeEncodingWin);
+        }
+    };
+
+    const setStatusUI = (text, ratio, mode = "idle") => {
+        const clamped = clampNum(ratio, 0, 1, 0);
+        const pct = Math.round(clamped * 100);
+        statusTextEl.textContent = text || "Idle";
+        progFill.style.width = `${pct}%`;
+        progPctEl.textContent = `${pct}%`;
+
+        statusDot.className = "h3cc-status-dot" + (mode !== "idle" ? ` ${mode}` : "");
+        progFill.className = "h3cc-prog-fill" + (mode === "done" || mode === "error" ? ` ${mode}` : "");
+
+        if (mode === "running") {
+            statusTextEl.style.color = "#7dd3fc";
+        } else if (mode === "sampling") {
+            statusTextEl.style.color = "#c4b5fd";
+        } else if (mode === "done") {
+            statusTextEl.style.color = "#6ee7b7";
+        } else if (mode === "error") {
+            statusTextEl.style.color = "#fca5a5";
+        } else {
+            statusTextEl.style.color = "#94a3b8";
+        }
+    };
+
+    const onExecStart = () => {
+        ranInCurrentQueue = false;
+        isSelfExecuting = false;
+        ownSamplerActive = false;
+        ownSamplerFinished = false;
+        activeExecutingNodeId = null;
+        setActiveTimelineWindow(-1);
+    };
+
+    const onH3ccProgress = (ev) => {
+        const d = ev?.detail || {};
+        if (!d.node_id || String(d.node_id) !== String(node.id)) return;
+        const stage = String(d.stage || "Encoding...");
+        const ratio = Number(d.progress ?? 0);
+        const isDone = ratio >= 1.0;
+        isSelfExecuting = !isDone;
+        ranInCurrentQueue = true;
+        ownSamplerActive = false;
+        ownSamplerFinished = false;
+        setActiveTimelineWindow(typeof d.active_window === "number" ? d.active_window : -1);
+        setStatusUI(stage, ratio, isDone ? "done" : "running");
+    };
+
+    const onExecuting = (ev) => {
+        const detail = ev?.detail;
+        const activeId = typeof detail === "object" && detail !== null ? detail.node : detail;
+        activeExecutingNodeId = activeId != null ? String(activeId) : null;
+
+        if (activeId === null || activeId === undefined) {
+            isSelfExecuting = false;
+            ownSamplerActive = false;
+            setActiveTimelineWindow(-1);
+            if (ranInCurrentQueue) {
+                setStatusUI("Completed", 1.0, "done");
+                ranInCurrentQueue = false;
+                ownSamplerFinished = true;
+            }
+            return;
+        }
+
+        const activeStr = String(activeId);
+        if (activeStr === String(node.id)) {
+            isSelfExecuting = true;
+            ranInCurrentQueue = true;
+            ownSamplerActive = false;
+            ownSamplerFinished = false;
+            setStatusUI("Starting...", 0.02, "running");
+            return;
+        }
+
+        isSelfExecuting = false;
+        setActiveTimelineWindow(-1);
+
+        if (ranInCurrentQueue && !ownSamplerFinished) {
+            const ownedSamplers = getOwnedSamplerNodeIds();
+            if (ownedSamplers.has(activeStr)) {
+                ownSamplerActive = true;
+            } else if (ownSamplerActive) {
+                // Our own sampler just finished and execution moved on (e.g. to 2nd-pass upscale)
+                ownSamplerActive = false;
+                ownSamplerFinished = true;
+                setStatusUI("Completed", 1.0, "done");
+            }
+        }
+    };
+
+    const onGlobalProgress = (ev) => {
+        if (!ranInCurrentQueue || isSelfExecuting || ownSamplerFinished) return;
+        const d = ev?.detail || {};
+        const progNodeId = d.node != null ? String(d.node) : activeExecutingNodeId;
+        if (!progNodeId) return;
+
+        const ownedSamplers = getOwnedSamplerNodeIds();
+        if (!ownedSamplers.has(progNodeId)) return;
+
+        ownSamplerActive = true;
+        const val = Number(d.value);
+        const max = Number(d.max);
+        if (Number.isFinite(val) && Number.isFinite(max) && max > 0) {
+            setStatusUI(`Sampling ${val}/${max}`, val / max, "sampling");
+        }
+    };
+
+    const onExecSuccess = () => {
+        isSelfExecuting = false;
+        ownSamplerActive = false;
+        setActiveTimelineWindow(-1);
+        if (ranInCurrentQueue) {
+            setStatusUI("Completed", 1.0, "done");
+            ranInCurrentQueue = false;
+            ownSamplerFinished = true;
+            rollAioSeedIfRandom?.();
+        }
+    };
+
+    const onExecError = (ev) => {
+        const d = ev?.detail || {};
+        const errId = d.node_id !== undefined ? String(d.node_id) : null;
+        const ownedSamplers = getOwnedSamplerNodeIds();
+        if (errId && errId !== String(node.id) && !ownedSamplers.has(errId) && !isSelfExecuting && !ownSamplerActive) {
+            return;
+        }
+        isSelfExecuting = false;
+        ownSamplerActive = false;
+        ranInCurrentQueue = false;
+        setActiveTimelineWindow(-1);
+        setStatusUI("Error", 0, "error");
+    };
+
+    if (api && typeof api.addEventListener === "function") {
+        api.addEventListener("execution_start", onExecStart);
+        api.addEventListener("h3cc_progress", onH3ccProgress);
+        api.addEventListener("executing", onExecuting);
+        api.addEventListener("progress", onGlobalProgress);
+        api.addEventListener("execution_success", onExecSuccess);
+        api.addEventListener("execution_error", onExecError);
+    }
+
+    const pollTimer = setInterval(() => {
+        if (!node.graph) return;
+        syncLinkedInputsAndControls();
+        rebuildWindows(false);
+        ioCtrl.updateButton();
+    }, 200);
+
+    const prevOnRemoved = node.onRemoved;
+    node.onRemoved = function () {
+        clearInterval(pollTimer);
+        if (api && typeof api.removeEventListener === "function") {
+            api.removeEventListener("execution_start", onExecStart);
+            api.removeEventListener("h3cc_progress", onH3ccProgress);
+            api.removeEventListener("executing", onExecuting);
+            api.removeEventListener("progress", onGlobalProgress);
+            api.removeEventListener("execution_success", onExecSuccess);
+            api.removeEventListener("execution_error", onExecError);
+        }
+        ioCtrl.cleanup();
+        if (prevOnRemoved) return prevOnRemoved.apply(this, arguments);
+    };
+
+    // Initial render
+    syncDynamicInputs(node);
+    applySectionHeights();
+    syncLinkedInputsAndControls();
+    rebuildWindows(true);
+    ioCtrl.applyCollapse(true);
+
+    if (Array.isArray(state.size)) {
+        node.setSize([Math.max(MIN_W, state.size[0]), Math.max(440, state.size[1])]);
+    } else if (!node.size || node.size[0] < DEFAULT_W || node.size[1] < DEFAULT_H) {
+        node.setSize([Math.max(DEFAULT_W, node.size?.[0] || 0), Math.max(DEFAULT_H, node.size?.[1] || 0)]);
+    }
+}
+
+app.registerExtension({
+    name: "ComfyUI.H3ContextChain",
+
+    async beforeRegisterNodeDef(nodeType, nodeData) {
+        if (!TARGET_NODES.has(nodeData.name)) return;
+
+        const origCreated = nodeType.prototype.onNodeCreated;
+        nodeType.prototype.onNodeCreated = function () {
+            const res = origCreated ? origCreated.apply(this, arguments) : undefined;
+            sanitizeNullMetadataProps(this.properties);
+            if (!this._h3ccInitialized) {
+                setupContextConditioningUI(this);
+            } else {
+                this._h3ccRefreshFromNode?.();
+            }
+            queueMicrotask(() => sanitizeNullMetadataProps(this.properties));
+            return res;
+        };
+
+        const origConfigure = nodeType.prototype.onConfigure;
+        nodeType.prototype.onConfigure = function (info) {
+            if (info && typeof info === "object") {
+                sanitizeNullMetadataProps(info.properties);
+            }
+            const res = origConfigure ? origConfigure.apply(this, arguments) : undefined;
+            sanitizeNullMetadataProps(this.properties);
+            this._h3ccRefreshFromNode?.();
+            return res;
+        };
+
+        const origSerialize = nodeType.prototype.onSerialize;
+        nodeType.prototype.onSerialize = function (o) {
+            sanitizeNullMetadataProps(this.properties);
+            const res = origSerialize ? origSerialize.apply(this, arguments) : undefined;
+            if (o && typeof o === "object") {
+                sanitizeNullMetadataProps(o.properties);
+            }
+            return res;
+        };
+    },
+});
